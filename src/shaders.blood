@@ -11,20 +11,24 @@ struct Globals {
     sun: vec4f,          // direction to the sun, w: shadow texel in metres
     sun_color: vec4f,    // w: fog per metre
     sky_top: vec4f,      // w: number of lights
-    sky_horizon: vec4f,
-    sky_ground: vec4f,
+    sky_horizon: vec4f,  // w: 1 when there is a sky picture, and sky_top.x is its strength
+    sky_ground: vec4f,   // w: turn of the picture
+    soft: array<vec4f, 9>,
     lights: array<Light, 16>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var panorama: texture_2d<f32>;
+@group(0) @binding(4) var around: sampler;
+@group(0) @binding(5) var shade_map: texture_2d<f32>;
 
 const PI = 3.14159265;
 
 struct Vertex {
     @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
     @location(3) x: vec4f, @location(4) y: vec4f, @location(5) z: vec4f,   // rows of a 3x4 matrix
-    @location(6) color: vec4f, @location(7) surface: vec4f,               // metallic, roughness, emission, unused
+    @location(6) color: vec4f, @location(7) surface: vec4f,               // metallic, roughness, emission, occlusion
 }
 struct Point {
     @builtin(position) clip: vec4f,
@@ -38,6 +42,12 @@ fn place(v: Vertex) -> vec3f {
 }
 
 @vertex fn shadow_vertex(v: Vertex) -> @builtin(position) vec4f { return g.sun_proj * vec4f(place(v), 1.0); }
+@vertex fn depth_vertex(v: Vertex) -> @builtin(position) vec4f { return g.view_proj * vec4f(place(v), 1.0); }
+
+struct Hole { @builtin(position) clip: vec4f, @location(0) uv: vec2f }
+@vertex fn shadow_cutout_vertex(v: Vertex) -> Hole { return Hole(g.sun_proj * vec4f(place(v), 1.0), v.uv); }
+@vertex fn depth_cutout_vertex(v: Vertex) -> Hole { return Hole(g.view_proj * vec4f(place(v), 1.0), v.uv); }
+@fragment fn hole_fragment(p: Hole) { if (textureSample(image, image_sampler, p.uv).a < 0.5) { discard; } }
 
 @vertex fn mesh_vertex(v: Vertex) -> Point {
     var o: Point;
@@ -52,29 +62,49 @@ fn place(v: Vertex) -> vec3f {
     return o;
 }
 
+fn turned(d: vec3f) -> vec3f {
+    let s = sin(g.sky_ground.w); let c = cos(g.sky_ground.w);
+    return vec3f(c * d.x - s * d.z, d.y, s * d.x + c * d.z);
+}
+// The sky picture towards `d`. A higher level is a blurrier copy.
+fn photo(direction: vec3f, level: f32) -> vec3f {
+    let d = turned(direction);
+    let uv = vec2f(atan2(d.z, d.x) / (2.0 * PI) + 0.5, 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI);
+    return textureSampleLevel(panorama, around, uv, level).rgb * g.sky_top.x;
+}
+fn photo_soft(direction: vec3f) -> vec3f {
+    let d = turned(direction);
+    let c = g.soft[0].rgb + g.soft[1].rgb * d.y + g.soft[2].rgb * d.z + g.soft[3].rgb * d.x + g.soft[4].rgb * d.x * d.y
+        + g.soft[5].rgb * d.y * d.z + g.soft[6].rgb * (3.0 * d.z * d.z - 1.0) + g.soft[7].rgb * d.x * d.z + g.soft[8].rgb * (d.x * d.x - d.y * d.y);
+    return max(c, vec3f(0.0)) * g.sky_top.x;
+}
+
 fn sky(d: vec3f) -> vec3f {
+    if (g.sky_horizon.w > 0.0) { return photo(d, 0.0); }
     let up = clamp(d.y, -1.0, 1.0);
     if (up >= 0.0) { return mix(g.sky_horizon.rgb, g.sky_top.rgb, pow(up, 0.45)); }
     return mix(g.sky_horizon.rgb, g.sky_ground.rgb, smoothstep(0.0, 0.4, -up));
 }
 // Sky light arriving over a wide cone, for matte surfaces and rough reflections.
 fn soft_sky(d: vec3f) -> vec3f {
+    if (g.sky_horizon.w > 0.0) { return photo_soft(d); }
     let t = d.y * 0.5 + 0.5;
     return mix(g.sky_ground.rgb, mix(g.sky_horizon.rgb, g.sky_top.rgb, 0.4 * t * t), smoothstep(0.0, 0.75, t));
 }
 
-fn sunlight(world: vec3f, n: vec3f) -> f32 {
+fn sunlight(world: vec3f, n: vec3f, at: vec2f) -> f32 {
     let clip = g.sun_proj * vec4f(world + n * g.sun.w * 1.5, 1.0);
     let uv = clip.xy * vec2f(0.5, -0.5) + 0.5;
     if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || clip.z > 1.0) { return 1.0; }
-    let texel = 1.0 / 2048.0;
+    // Seventeen looks in a spiral, turned differently per pixel, make a soft edge.
+    let spin = 6.2831853 * fract(52.9829189 * fract(dot(floor(at), vec2f(0.06711056, 0.00583715))));
     var lit = 0.0;
-    for (var y = -1.5; y < 2.0; y += 1.0) {
-        for (var x = -1.5; x < 2.0; x += 1.0) {
-            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(x, y) * texel * 1.3, clip.z);
-        }
+    for (var i = 0; i < 17; i++) {
+        let r = sqrt((f32(i) + 0.5) / 17.0) * 3.0 / 4096.0;
+        let a = f32(i) * 2.3999632 + spin;
+        lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(cos(a), sin(a)) * r, clip.z);
     }
-    return lit / 16.0;
+    return lit / 17.0;
 }
 
 fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f, base: vec3f, metal: f32) -> vec3f {
@@ -92,22 +122,67 @@ fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f, base: vec3f, metal
 
 @group(1) @binding(0) var image: texture_2d<f32>;
 @group(1) @binding(1) var image_sampler: sampler;
+@group(1) @binding(2) var bumps: texture_2d<f32>;
+@group(1) @binding(3) var surface: texture_2d<f32>;   // occlusion, roughness, metallic
 
-@fragment fn mesh_fragment(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+// Tilts the normal by the bump picture. The directions come from how the picture lies on the surface.
+fn bumped(n: vec3f, world: vec3f, uv: vec2f) -> vec3f {
+    let b = textureSample(bumps, image_sampler, uv).xyz * 2.0 - 1.0;
+    let px = dpdx(world); let py = dpdy(world); let ux = dpdx(uv); let uy = dpdy(uv);
+    let a = cross(py, n); let c = cross(n, px);
+    let t = a * ux.x + c * uy.x;
+    let s = a * ux.y + c * uy.y;
+    let size = max(dot(t, t), dot(s, s));
+    if (size < 1e-20) { return n; }
+    let k = inverseSqrt(size);
+    return normalize(t * k * b.x - s * k * b.y + n * max(b.z, 0.05));
+}
+
+// How strongly a surface mirrors its surroundings (Karis' fit).
+fn mirror(f0: vec3f, rough: f32, nv: f32) -> vec3f {
+    let r = rough * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return f0 * (-1.04 * a + r.z) + 1.04 * a + r.w;
+}
+
+// Contact shadow at this pixel; four looks cancel its noise pattern.
+fn nearby(at: vec2f) -> f32 {
+    let size = vec2f(textureDimensions(shade_map));
+    let uv = at * 0.5 / size;
+    var sum = 0.0;
+    for (var i = 0; i < 4; i++) {
+        sum += textureSampleLevel(shade_map, around, uv + (vec2f(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0) / size, 0.0).r;
+    }
+    return sum / 4.0;
+}
+
+@fragment fn cutout_fragment(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let alpha = textureSample(image, image_sampler, p.uv).a;
+    let edge = clamp((alpha - 0.5) / max(fwidth(alpha), 1e-4) + 0.5, 0.0, 1.0);
+    let c = lit(p, front);
+    if (edge <= 0.0) { discard; }
+    return vec4f(c.rgb, edge);
+}
+@fragment fn mesh_fragment(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return lit(p, front); }
+
+fn lit(p: Point, front: bool) -> vec4f {
     let texel = textureSample(image, image_sampler, p.uv);
     let base = p.color.rgb * texel.rgb;
     let alpha = p.color.a * texel.a;
     let v = normalize(g.eye.xyz - p.world);
     var n = normalize(p.normal);
     if (dot(n, v) < 0.0 && !front) { n = -n; }
-    let metal = p.surface.x;
+    let smooth_n = n;
+    n = bumped(n, p.world, p.uv);
+    let map = textureSample(surface, image_sampler, p.uv).rgb;
+    let metal = p.surface.x * map.b;
     // Widen highlights where the normal changes quickly, or they flicker in motion.
     let bend = dot(dpdx(n), dpdx(n)) + dot(dpdy(n), dpdy(n));
-    let rough = clamp(sqrt(p.surface.y * p.surface.y + min(bend, 0.18)), 0.05, 1.0);
+    let rough = clamp(sqrt(pow(p.surface.y * map.g, 2.0) + min(bend, 0.18)), 0.05, 1.0);
     let f0 = mix(vec3f(0.04), base, metal);
 
     var light = shine(n, v, g.sun.xyz, rough, f0, base, metal) * g.sun_color.rgb;
-    if (dot(n, g.sun.xyz) > 0.0) { light *= sunlight(p.world, n); }
+    if (dot(n, g.sun.xyz) > 0.0) { light *= sunlight(p.world, smooth_n, p.clip.xy); }
     for (var i = 0; i < i32(g.sky_top.w); i++) {
         let to = g.lights[i].place.xyz - p.world;
         let d2 = max(dot(to, to), 1e-4);
@@ -116,10 +191,16 @@ fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f, base: vec3f, metal
         light += shine(n, v, to / sqrt(d2), rough, f0, base, metal) * g.lights[i].color.rgb * fade * fade / d2;
     }
     let nv = max(dot(n, v), 0.0);
-    let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    let fr = mirror(f0, rough, nv);
     let r = reflect(-v, n);
-    light += (1.0 - fr) * (1.0 - metal) * base * soft_sky(n);
-    light += fr * mix(sky(r), soft_sky(r), sqrt(rough));
+    let open = nearby(p.clip.xy) * mix(1.0, map.r, p.surface.w);
+    light += (1.0 - fr) * (1.0 - metal) * base * soft_sky(n) * open;
+    var seen = mix(sky(r), soft_sky(r), sqrt(rough));
+    if (g.sky_horizon.w > 0.0) {
+        let levels = f32(textureNumLevels(panorama));
+        seen = mix(photo(r, rough * (levels - 4.0)), photo_soft(r), smoothstep(0.6, 1.0, rough));
+    }
+    light += fr * seen * clamp(pow(nv + open, 2.0 * rough) - 1.0 + open, 0.0, 1.0);
     light += base * p.surface.z;
 
     let haze = 1.0 - exp(-length(g.eye.xyz - p.world) * g.sun_color.w);
@@ -137,9 +218,50 @@ fn corner(i: u32) -> Full {
     o.clip.z = 1.0;
     return o;
 }
+// Contact shadows: how much of the sky is hidden by things within half a metre.
+@group(0) @binding(1) var near_depth: texture_depth_2d;
+fn world_at(pixel: vec2i, size: vec2i) -> vec3f {
+    let at = clamp(pixel, vec2i(0), size - 1);
+    let uv = (vec2f(at) + 0.5) / vec2f(size);
+    let w = g.from_clip * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), textureLoad(near_depth, at, 0), 1.0);
+    return w.xyz / w.w;
+}
+@fragment fn shade_fragment(p: Full) -> @location(0) vec4f {
+    let size = vec2i(textureDimensions(near_depth));
+    let at = vec2i(p.clip.xy);
+    if (textureLoad(near_depth, at, 0) >= 1.0) { return vec4f(1.0); }
+    let here = world_at(at, size);
+    // Of the two neighbours on each side, the closer one belongs to the same surface.
+    let l = here - world_at(at - vec2i(1, 0), size); let r = world_at(at + vec2i(1, 0), size) - here;
+    let u = here - world_at(at - vec2i(0, 1), size); let d = world_at(at + vec2i(0, 1), size) - here;
+    let x = select(r, l, dot(l, l) < dot(r, r)); let y = select(d, u, dot(u, u) < dot(d, d));
+    let n = normalize(cross(y, x));
+    let spin = 6.2831853 * fract(52.9829189 * fract(dot(floor(p.clip.xy), vec2f(0.06711056, 0.00583715))));
+    let t = normalize(select(cross(n, vec3f(0.0, 1.0, 0.0)), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.99));
+    let b = cross(n, t);
+    let far = length(here - g.eye.xyz);
+    let reach = 0.5;
+    var hidden = 0.0;
+    for (var i = 0; i < 14; i++) {
+        let k = (f32(i) + 0.5) / 14.0;
+        let a = f32(i) * 2.3999632 + spin;
+        let flat = sqrt(k);
+        let way = (t * cos(a) + b * sin(a)) * flat + n * sqrt(1.0 - k);
+        let spot = here + n * far * 0.002 + way * reach * (0.08 + 0.92 * fract(k * 7.37 + spin) * fract(k * 7.37 + spin));
+        let clip = g.view_proj * vec4f(spot, 1.0);
+        let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+        if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { continue; }
+        let found = world_at(vec2i(uv * vec2f(size)), size);
+        let gap = length(spot - g.eye.xyz) - length(found - g.eye.xyz);
+        if (gap > far * 0.001) { hidden += smoothstep(1.0, 0.0, (gap - reach) / reach); }
+    }
+    return vec4f(pow(1.0 - hidden / 14.0, 1.2));
+}
+
 @fragment fn sky_fragment(p: Full) -> @location(0) vec4f {
     let far = g.from_clip * vec4f(p.uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 1.0, 1.0);
     let d = normalize(far.xyz / far.w - g.eye.xyz);
+    if (g.sky_horizon.w > 0.0) { return vec4f(photo(d, 0.0) * g.eye.w, 1.0); }
     let near = max(dot(d, g.sun.xyz), 0.0);
     let glow = g.sun_color.rgb * (smoothstep(0.99985, 0.99995, near) * 12.0 + pow(near, 350.0) * 0.25 + pow(near, 12.0) * 0.02);
     return vec4f((sky(d) + select(vec3f(0.0), glow, d.y > -0.02)) * g.eye.w, 1.0);

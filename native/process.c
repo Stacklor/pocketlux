@@ -18,6 +18,13 @@ static int split(const uint8_t *args, size_t len, char *copy, char **list) {
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
+
+uint64_t plx_peak_memory(void) {
+    PROCESS_MEMORY_COUNTERS m = {.cb = sizeof m};
+    return GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m) ? m.PeakWorkingSetSize : 0;
+}
+
 static HANDLE child, pipe_in;
 
 // Quotes one argument the way Windows programs expect to read it back.
@@ -94,9 +101,16 @@ int plx_encoder_close(void) {
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
+
+uint64_t plx_peak_memory(void) {
+    struct rusage u;
+    return getrusage(RUSAGE_SELF, &u) ? 0 : (uint64_t)u.ru_maxrss * 1024;
+}
+
 static pid_t child;
 static int pipe_in = -1;
 

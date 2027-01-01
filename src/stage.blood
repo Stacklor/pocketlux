@@ -4,10 +4,11 @@ namespace pocketlux.stage
 /// A drawable piece: one mesh with one material, placed inside its object.
 pub struct Part {
     mesh: u32
-    texture: u32
+    material: u32
     color: math.Vec4
-    /// metallic, roughness, emission
-    surface: math.Vec3
+    /// metallic, roughness, emission, occlusion
+    surface: math.Vec4
+    holes: bool
     place: math.Mat4
     /// The model's node that moves it.
     node: u64
@@ -74,6 +75,9 @@ priv fn put_matrix(mut out: Vec<f32>, m: math.Mat4) {
     put4(mut out, m.x_axis); put4(mut out, m.y_axis); put4(mut out, m.z_axis); put4(mut out, m.w_axis)
 }
 
+/// Parts with the same key can be drawn together.
+priv fn Part.key(p: Part) -> u64 { (p.material.to_u64() << 32) | p.mesh.to_u64() }
+
 struct Placed { part: u64, item: u64, model: math.Mat4, depth: f32, visible: bool }
 
 /// Is the box outside the view? Tests the six planes of the camera's pyramid.
@@ -109,7 +113,7 @@ priv fn world_box(m: math.Mat4, low: math.Vec3, high: math.Vec3) -> (math.Vec3, 
 priv fn order(a: f32, b: f32) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
 
 /// Fills `f` with the scene at `time`.
-pub fn compose(scene: pocketlux.scene.Scene, mut items: Vec<Item>, time: f32, mut f: Frame) {
+pub fn compose(scene: pocketlux.scene.Scene, mut items: Vec<Item>, soft: Vec<math.Vec3>, time: f32, mut f: Frame) {
     f.globals.clear(); f.instances.clear(); f.draws.clear()
     let eye = moved(scene, "camera", "position", scene.camera.position.vec(), time)
     let target = moved(scene, "camera", "target", scene.camera.target.vec(), time)
@@ -165,23 +169,25 @@ pub fn compose(scene: pocketlux.scene.Scene, mut items: Vec<Item>, time: f32, mu
     put_matrix(mut f.globals, clip.try_inverse() ?? math.Mat4.IDENTITY)
     put_matrix(mut f.globals, sun_clip)
     put3(mut f.globals, eye, scene.exposure)
-    put3(mut f.globals, sun, radius * 2.0 / 2048.0)
+    put3(mut f.globals, sun, radius * 2.0 / 4096.0)
     put3(mut f.globals, scene.sun.color.vec().scale(scene.sun.strength * SUNNY), scene.fog)
-    put3(mut f.globals, scene.sky.top.vec().scale(scene.sky.strength), count.to_f32())
-    put3(mut f.globals, scene.sky.horizon.vec().scale(scene.sky.strength), 0.0)
-    put3(mut f.globals, scene.sky.ground.vec().scale(scene.sky.strength), 0.0)
+    let photo = soft.len() > 0
+    put3(mut f.globals, (if photo { math.Vec3.splat(1.0) } else { scene.sky.top.vec() }).scale(scene.sky.strength), count.to_f32())
+    put3(mut f.globals, scene.sky.horizon.vec().scale(scene.sky.strength), if photo { 1.0 } else { 0.0 })
+    put3(mut f.globals, scene.sky.ground.vec().scale(scene.sky.strength), scene.sky.turn * DEGREES)
+    for i in 0..9u64 { put3(mut f.globals, if photo { soft[i] } else { math.Vec3.ZERO }, 0.0) }
     for l in scene.lights {
         let strength = moved(scene, l.name, "strength", math.Vec3.splat(l.strength), time).x
         put3(mut f.globals, moved(scene, l.name, "position", l.position.vec(), time), l.reach.max(0.01))
         put3(mut f.globals, moved(scene, l.name, "color", l.color.vec(), time).scale(strength), 0.0)
     }
 
-    // Solid things near to far, so hidden pixels are skipped; glass far to near, so it blends right.
+    // Solid things by shape, so copies are drawn together; glass far to near, so it blends right.
     placed.sort_by { a, b =>
         let (x, y) = (items[a.item].parts[a.part].color.w < 1.0, items[b.item].parts[b.part].color.w < 1.0)
         if x != y { if x { Ordering.Greater } else { Ordering.Less } }
         else if x { order(b.depth, a.depth) }
-        else { order(a.depth, b.depth) }
+        else { items[a.item].parts[a.part].key().cmp(items[b.item].parts[b.part].key()).then(order(a.depth, b.depth)) }
     }
     for p in placed {
         let part = items[p.item].parts.get_view(p.part) ?? continue
@@ -189,9 +195,14 @@ pub fn compose(scene: pocketlux.scene.Scene, mut items: Vec<Item>, time: f32, mu
         let first = (f.instances.len() / 20).to_u32()
         put4(mut f.instances, rows.x_axis); put4(mut f.instances, rows.y_axis); put4(mut f.instances, rows.z_axis)
         put4(mut f.instances, part.color)
-        put3(mut f.instances, part.surface, 0.0)
+        put4(mut f.instances, part.surface)
         // Out of sight, it may still cast a shadow into the picture.
-        let flags: u32 = if part.color.w < 1.0 { 1 } else if p.visible { 0 } else { 4 }
-        for x in [part.mesh, part.texture, first, 1, flags] { f.draws.push(x) }
+        let flags: u32 = if part.color.w < 1.0 { 1 } else { (if part.holes { 2u32 } else { 0 }) | (if p.visible { 0u32 } else { 4 }) }
+        let n = f.draws.len()
+        if n > 0 && flags != 1 && f.draws[n - 5] == part.mesh && f.draws[n - 4] == part.material && f.draws[n - 1] == flags {
+            f.draws[n - 2] += 1
+        } else {
+            for x in [part.mesh, part.material, first, 1, flags] { f.draws.push(x) }
+        }
     }
 }

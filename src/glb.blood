@@ -56,6 +56,8 @@ priv struct Material {
     pbrMetallicRoughness: Pbr = Pbr {}
     emissiveFactor: Vec<f32> = []
     alphaMode: str = "OPAQUE"
+    normalTexture: Option<TextureRef> = .None
+    occlusionTexture: Option<TextureRef> = .None
 }
 @derive(std.Json)
 priv struct Pbr {
@@ -63,6 +65,7 @@ priv struct Pbr {
     metallicFactor: f32 = 1.0
     roughnessFactor: f32 = 1.0
     baseColorTexture: Option<TextureRef> = .None
+    metallicRoughnessTexture: Option<TextureRef> = .None
 }
 @derive(std.Json)
 priv struct TextureRef { index: u64 }
@@ -98,6 +101,9 @@ priv struct Sampler { input: u64, output: u64, interpolation: str = "LINEAR" }
 
 pub struct Model {
     pieces: Vec<Piece>
+    /// Each shape once, however many objects share it.
+    meshes: Vec<pocketlux.shapes.Mesh>
+    looks: Vec<Look>
     pictures: Vec<image.Image>
     nodes: Vec<Joint>
     tracks: Vec<Track>
@@ -105,13 +111,20 @@ pub struct Model {
     has_bones: bool
 }
 
-pub struct Piece {
-    mesh: pocketlux.shapes.Mesh
-    node: u64
+@derive(Copy)
+pub struct Piece { mesh: u64, node: u64, look: u64 }
+
+/// A material. Pictures are indices into `Model.pictures`.
+@derive(Copy)
+pub struct Look {
     color: math.Vec4
-    surface: math.Vec3
-    /// Index into `pictures`.
-    picture: Option<u64>
+    /// metallic, roughness, emission, occlusion
+    surface: math.Vec4
+    picture: Option<u64> = .None
+    bumps: Option<u64> = .None
+    measures: Option<u64> = .None
+    /// Leaves and the like: parts of the picture are holes.
+    holes: bool = false
 }
 
 /// One step in the file's tree. Parents come before children.
@@ -281,7 +294,15 @@ pub fn read(bytes: [u8]) -> Model fails { Error } {
         bytes[data + 8..data + 8 + n]
     } else { bytes[0..0] }
 
-    let out = Model { pieces: [], pictures: [], nodes: [], tracks: [], has_bones: f.skins.len() > 0 }
+    let out = Model { pieces: [], meshes: [], looks: [], pictures: [], nodes: [], tracks: [], has_bones: f.skins.len() > 0 }
+    // Material 0 is for meshes without one.
+    out.looks.push(Look { color: math.Vec4 { x: 0.8, y: 0.8, z: 0.8, w: 1.0 }, surface: math.Vec4 { x: 0.0, y: 0.5, z: 0.0, w: 0.0 } })
+    for m in f.materials { out.looks.push(look(f, m)?) }
+    let first_mesh: Vec<u64> = []
+    for m in f.meshes {
+        first_mesh.push(out.meshes.len())
+        for p in m.primitives { if p.mode == 4 { out.meshes.push(read_mesh(f, bin, p)?) } }
+    }
     // File order is arbitrary, so walk the tree and renumber: parents first.
     let renumbered: Vec<Option<u64>> = [.None for _ in f.nodes]
     let todo: Vec<(u64, Option<u64>)> = []
@@ -301,9 +322,13 @@ pub fn read(bytes: [u8]) -> Model fails { Error } {
         for c in n.children { todo.push((c, .Some(id))) }
         if n.mesh is .Some(m) {
             let .Some(entry) = f.meshes.get_view(m) else { return bad("The GLB file points at a missing mesh.")? }
+            let mesh = first_mesh[m]
             for p in entry.primitives {
                 if p.mode != 4 { continue }
-                out.pieces.push(piece(f, bin, p, id)?)
+                let look = match p.material { .Some(i) => i + 1, .None => 0 }
+                if look >= out.looks.len() { return bad("The GLB file points at a missing material.")? }
+                out.pieces.push(Piece { mesh, node: id, look })
+                mesh += 1
             }
         }
     }
@@ -332,27 +357,31 @@ pub fn read(bytes: [u8]) -> Model fails { Error } {
     out
 }
 
-priv fn piece(f: File, bin: [u8], p: Primitive, node: u64) -> Piece fails { Error } {
-    let (color, surface) = (math.Vec4.splat(0.8), math.Vec3.new(0.0, 0.5, 0.0))
-    color.w = 1.0
-    let picture: Option<u64> = .None
-    if p.material is .Some(i) {
-        let .Some(m) = f.materials.get_view(i) else { return bad("The GLB file points at a missing material.")? }
-        let pbr = m.pbrMetallicRoughness
-        let b = pbr.baseColorFactor
-        color = if b.len() == 4 { math.Vec4 { x: b[0], y: b[1], z: b[2], w: b[3] } } else { math.Vec4.splat(1.0) }
-        if m.alphaMode == "OPAQUE" { color.w = 1.0 }
-        surface = math.Vec3.new(pbr.metallicFactor, pbr.roughnessFactor, 0.0)
-        let glow = vec3(m.emissiveFactor, math.Vec3.ZERO)
-        if glow.length() > 0.0 {
-            // One emission number, so a glowing material takes the glow's colour.
-            color = glow.extend(color.w)
-            surface.z = 1.0
-        }
-        if (pbr.baseColorTexture is .Some(t)) && (f.textures.get_view(t.index) is .Some(entry)) { picture = entry.source }
-    }
+priv fn source(f: File, t: Option<TextureRef>) -> Option<u64> fails { Error } {
+    let .Some(r) = t else { return .None }
+    let .Some(entry) = f.textures.get_view(r.index) else { return bad("The GLB file points at a missing picture.")? }
+    let picture = entry.source
     if (picture is .Some(i)) && i >= f.images.len() { return bad("The GLB file points at a missing picture.")? }
-    Piece { mesh: read_mesh(f, bin, p)?, node, color, surface, picture }
+    picture
+}
+
+priv fn look(f: File, m: Material) -> Look fails { Error } {
+    let pbr = m.pbrMetallicRoughness
+    let b = pbr.baseColorFactor
+    let color = if b.len() == 4 { math.Vec4 { x: b[0], y: b[1], z: b[2], w: b[3] } } else { math.Vec4.splat(1.0) }
+    if m.alphaMode != "BLEND" { color.w = 1.0 }
+    let surface = math.Vec4 { x: pbr.metallicFactor, y: pbr.roughnessFactor, z: 0.0, w: 0.0 }
+    let glow = vec3(m.emissiveFactor, math.Vec3.ZERO)
+    if glow.length() > 0.0 {
+        // One emission number, so a glowing material takes the glow's colour.
+        color = glow.extend(color.w)
+        surface.z = 1.0
+    }
+    let measures = source(f, pbr.metallicRoughnessTexture)?
+    let occlusion = source(f, m.occlusionTexture)?
+    // Occlusion is used when it shares the roughness picture, as Blender and Poly Haven do.
+    if (occlusion is .Some(_)) && occlusion == measures { surface.w = 1.0 }
+    Look { color, surface, picture: source(f, pbr.baseColorTexture)?, bumps: source(f, m.normalTexture)?, measures, holes: m.alphaMode == "MASK" }
 }
 
 // ------------------------------------------------------------------ animation

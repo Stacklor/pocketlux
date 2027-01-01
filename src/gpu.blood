@@ -4,7 +4,9 @@ namespace pocketlux.gpu
 extern service Native {
     fn open(width: u32, height: u32, want: u32, video: u32, shader: [u8]) -> i32 = "plx_open"
     fn mesh(vertices: [f32], indices: [u32]) -> i64 = "plx_mesh"
-    fn texture(w: u32, h: u32, rgba: [u8]) -> i64 = "plx_texture"
+    fn texture(w: u32, h: u32, rgba: [u8], is_color: u32) -> i64 = "plx_texture"
+    fn material(color: u32, bumps: u32, surface: u32) -> i64 = "plx_material"
+    fn panorama(w: u32, h: u32, rgba: [f32]) -> i32 = "plx_panorama"
     fn frame(globals: [f32], instances: [f32], draws: [u32]) -> i32 = "plx_frame"
     fn waiting() -> u32 = "plx_waiting"
     fn slots() -> u32 = "plx_slots"
@@ -13,6 +15,7 @@ extern service Native {
     fn error(mut out: [u8]) -> u32 = "plx_error"
     fn info(mut out: [u8]) -> u32 = "plx_gpu_info"
     fn close() = "plx_close"
+    fn peak_memory() -> u64 = "plx_peak_memory"
     fn run(args: [u8]) -> i32 = "plx_run"
     fn encoder_open(args: [u8]) -> i32 = "plx_encoder_open"
     fn encoder_close() -> i32 = "plx_encoder_close"
@@ -48,10 +51,25 @@ pub fn mesh(vertices: [f32], indices: [u32]) -> u32 needs { Native } fails { Err
     id.to_u32()
 }
 
-pub fn texture(w: u32, h: u32, rgba: [u8]) -> u32 needs { Native } fails { Error } {
-    let id = Native.texture(w, h, rgba)
+pub const NO_PICTURE: u32 = 0
+pub const NO_BUMPS: u32 = 1
+
+/// Uploads a picture. Bump and surface pictures hold measurements, not colours.
+pub fn texture(w: u32, h: u32, rgba: [u8], is_color: bool) -> u32 needs { Native } fails { Error } {
+    let id = Native.texture(w, h, rgba, if is_color { 1 } else { 0 })
     if id < 0 { fail last_error() }
     id.to_u32()
+}
+
+/// Ties three pictures together for drawing.
+pub fn material(color: u32, bumps: u32, surface: u32) -> u32 needs { Native } fails { Error } {
+    let id = Native.material(color, bumps, surface)
+    if id < 0 { fail last_error() }
+    id.to_u32()
+}
+
+pub fn panorama(w: u32, h: u32, rgba: [f32]) needs { Native } fails { Error } {
+    if Native.panorama(w, h, rgba) != 0 { fail last_error() }
 }
 
 /// Queues one frame. At most `slots()` can wait at a time.
@@ -70,6 +88,8 @@ pub fn take_to_encoder() needs { Native } fails { Error } {
     if Native.take_to_encoder() != 0 { fail last_error() }
 }
 
+/// The most memory used so far, in megabytes.
+pub fn peak_memory() -> u64 needs { Native } { Native.peak_memory() / 1048576 }
 pub fn close() needs { Native } { Native.close() }
 
 priv fn pack(args: [str]) -> Vec<u8> {

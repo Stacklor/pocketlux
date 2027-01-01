@@ -64,27 +64,79 @@ fn load(path: str) -> pocketlux.scene.Scene needs { std.sys.Fs } fails { Stop } 
 
 fn beside(scene: str, file: str) -> str { std.path.join(std.path.parent(scene) ?? ".", file) }
 
-/// Loads meshes, models and pictures onto the graphics chip.
-fn upload(path: str, scene: pocketlux.scene.Scene) -> Vec<pocketlux.stage.Item> needs { std.sys.Fs, std.sys.Stdio, pocketlux.gpu.Native } fails { Stop, pocketlux.gpu.Error } {
-    let textures: Map<str, u32> = Map.new()
-    let shapes: Map<str, u32> = Map.new()
-    for m in scene.materials {
-        if m.texture == "" || textures.get_view(m.texture) is .Some(_) { continue }
-        let file = beside(path, m.texture)
-        let bytes = try { std.sys.Fs.read(file)? } catch { e => return stop("Cannot read the picture $file: ${e.kind}")? }
-        let picture = try { image.decode(bytes, image.Caps.default())? } catch { _ => return stop("$file is not a picture Pocketlux can read. Use PNG or JPEG.")? }
-        textures.insert(m.texture.clone(), pocketlux.gpu.texture(picture.w, picture.h, picture.pixels)?)
+fn open_picture(file: str) -> image.Image needs { std.sys.Fs } fails { Stop } {
+    let bytes = try { std.sys.Fs.read(file)? } catch { e => return stop("Cannot read the picture $file: ${e.kind}")? }
+    try { image.decode(bytes, image.Caps.default())? } catch { _ => return stop("$file is not a picture Pocketlux can read. Use PNG or JPEG.")? }
+}
+
+fn open_sky(file: str) -> pocketlux.hdr.Sky needs { std.sys.Fs } fails { Stop } {
+    let bytes = try { std.sys.Fs.read(file)? } catch { e => return stop("Cannot read the sky $file: ${e.kind}")? }
+    try { pocketlux.hdr.read(bytes)? } catch { e => return stop("$file: ${e.message}")? }
+}
+
+fn open_model(file: str) -> pocketlux.glb.Model needs { std.sys.Fs } fails { Stop } {
+    let bytes = try { std.sys.Fs.read(file)? } catch { e => return stop("Cannot read the model $file: ${e.kind}")? }
+    try { pocketlux.glb.read(bytes)? } catch { e => return stop("$file: ${e.message}")? }
+}
+
+/// Opens every file the scene uses and lists the ones that will not work.
+fn check(path: str, scene: pocketlux.scene.Scene) needs { std.sys.Fs } fails { Stop } {
+    let bad: Vec<str> = []
+    let seen: Vec<str> = []
+    if scene.sky.picture != "" {
+        try { let _ = open_sky(beside(path, scene.sky.picture))? } catch { e => bad.push(e.message) }
     }
+    for m in scene.materials {
+        if m.texture == "" { continue }
+        try { let _ = open_picture(beside(path, m.texture))? } catch { e => bad.push(e.message) }
+    }
+    for o in scene.objects {
+        if o.model == "" || seen.contains(o.model) { continue }
+        seen.push(o.model.clone())
+        try { let _ = open_model(beside(path, o.model))? } catch { e => bad.push(e.message) }
+    }
+    if bad.len() > 0 {
+        let all = "$path has ${bad.len()} problem(s):"
+        for b in bad { all.push("\n  - $b") }
+        stop(all)?
+    }
+}
+
+/// Everything that stays the same from frame to frame.
+struct Loaded {
+    items: Vec<pocketlux.stage.Item>
+    /// Soft light from the sky picture; empty without one.
+    soft: Vec<math.Vec3>
+}
+
+/// Loads meshes, models and pictures onto the graphics chip.
+fn upload(path: str, scene: pocketlux.scene.Scene) -> Loaded needs { std.sys.Fs, std.sys.Stdio, pocketlux.gpu.Native } fails { Stop, pocketlux.gpu.Error } {
+    let soft: Vec<math.Vec3> = []
+    if scene.sky.picture != "" {
+        let sky = open_sky(beside(path, scene.sky.picture))?
+        pocketlux.gpu.panorama(sky.w, sky.h, sky.pixels)?
+        soft = pocketlux.hdr.soft_light(sky)
+    }
+    let materials: Vec<u32> = []
+    for m in scene.materials {
+        let picture = pocketlux.gpu.NO_PICTURE
+        if m.texture != "" {
+            let p = open_picture(beside(path, m.texture))?
+            picture = pocketlux.gpu.texture(p.w, p.h, p.pixels, true)?
+        }
+        materials.push(pocketlux.gpu.material(picture, pocketlux.gpu.NO_BUMPS, pocketlux.gpu.NO_PICTURE)?)
+    }
+    let shapes: Map<str, u32> = Map.new()
     let items: Vec<pocketlux.stage.Item> = []
     for o in scene.objects {
         let given: Option<u64> = .None
         for i in 0..scene.materials.len() { if scene.materials[i].name == o.material { given = .Some(i) } }
-        let (color, surface, texture) = (math.Vec4 { x: 0.8, y: 0.8, z: 0.8, w: 1.0 }, math.Vec3.new(0.0, 0.5, 0.0), 0u32)
+        let (color, surface, material) = (math.Vec4 { x: 0.8, y: 0.8, z: 0.8, w: 1.0 }, math.Vec4 { x: 0.0, y: 0.5, z: 0.0, w: 0.0 }, 0u32)
         if given is .Some(i) {
             let m = scene.materials.get_view(i) ?? continue
             color = m.color.vec().extend(m.opacity)
-            surface = math.Vec3.new(m.metallic, m.roughness, m.emission)
-            texture = if m.texture == "" { 0 } else { textures.get_cloned(m.texture) ?? 0 }
+            surface = math.Vec4 { x: m.metallic, y: m.roughness, z: m.emission, w: 0.0 }
+            material = materials[i]
         }
         if o.shape != "" {
             let mesh = match shapes.get_cloned(o.shape) {
@@ -98,37 +150,58 @@ fn upload(path: str, scene: pocketlux.scene.Scene) -> Vec<pocketlux.stage.Item> 
             }
             let half = math.Vec3.splat(0.5)
             items.push(pocketlux.stage.Item {
-                parts: [pocketlux.stage.Part { mesh, texture, color, surface, place: math.Mat4.IDENTITY, node: 0, low: half.neg(), high: half }]
+                parts: [pocketlux.stage.Part { mesh, material, color, surface, holes: false, place: math.Mat4.IDENTITY, node: 0, low: half.neg(), high: half }]
                 model: .None
             })
             continue
         }
         let file = beside(path, o.model)
-        let bytes = try { std.sys.Fs.read(file)? } catch { e => return stop("Cannot read the model $file: ${e.kind}")? }
-        let model = try { pocketlux.glb.read(bytes)? } catch { e => return stop("$file: ${e.message}")? }
+        let model = open_model(file)?
         if model.has_bones { say("Note: $file has a character with bones. Pocketlux cannot bend it yet, so it stays in its rest pose.") }
+        // The same picture can hold colours for one material and measurements for another.
+        let colors: Vec<bool> = [false for _ in model.pictures]
+        for l in model.looks { if l.picture is .Some(i) { colors[i] = true } }
         let pictures: Vec<u32> = []
-        for p in model.pictures { pictures.push(pocketlux.gpu.texture(p.w, p.h, p.pixels)?) }
+        for i in 0..model.pictures.len() {
+            let p = model.pictures.get_view(i) ?? continue
+            pictures.push(pocketlux.gpu.texture(p.w, p.h, p.pixels, colors[i])?)
+        }
+        let looks: Vec<u32> = []
+        for l in model.looks {
+            looks.push(pocketlux.gpu.material(
+                match l.picture { .Some(i) => pictures[i], .None => pocketlux.gpu.NO_PICTURE },
+                match l.bumps { .Some(i) => pictures[i], .None => pocketlux.gpu.NO_BUMPS },
+                match l.measures { .Some(i) => pictures[i], .None => pocketlux.gpu.NO_PICTURE },
+            )?)
+        }
+        let meshes: Vec<u32> = []
+        let boxes: Vec<(math.Vec3, math.Vec3)> = []
+        for m in model.meshes {
+            meshes.push(pocketlux.gpu.mesh(m.vertices, m.indices)?)
+            boxes.push(bounds(m))
+        }
         let parts: Vec<pocketlux.stage.Part> = []
         for p in model.pieces {
-            let (low, high) = bounds(p.mesh)
+            let l = model.looks[p.look]
             let own = given is .None
             parts.push(pocketlux.stage.Part {
-                mesh: pocketlux.gpu.mesh(p.mesh.vertices, p.mesh.indices)?
-                texture: if !own { texture } else { match p.picture { .Some(i) => pictures[i], .None => 0 } }
-                color: if own { p.color } else { color }
-                surface: if own { p.surface } else { surface }
+                mesh: meshes[p.mesh]
+                material: if own { looks[p.look] } else { material }
+                color: if own { l.color } else { color }
+                surface: if own { l.surface } else { surface }
+                holes: own && l.holes
                 place: math.Mat4.IDENTITY
                 node: p.node
-                low, high
+                low: boxes[p.mesh].0
+                high: boxes[p.mesh].1
             })
         }
         // The chip has its own copy now.
-        model.pieces = []
+        model.meshes = []
         model.pictures = []
         items.push(pocketlux.stage.Item { parts, model: .Some(model) })
     }
-    items
+    Loaded { items, soft }
 }
 
 fn bounds(m: pocketlux.shapes.Mesh) -> (math.Vec3, math.Vec3) {
@@ -178,7 +251,7 @@ fn render(path: str, out: str, chip: str, encoder: str, quality: u32) needs { st
     let scene = load(path)?
     let encoder = pick_encoder(encoder)?
     pocketlux.gpu.open(scene.width, scene.height, want(chip)?, true)?
-    let items = upload(path, scene)?
+    let loaded = upload(path, scene)?
     let frames = (scene.seconds * scene.fps.to_f32() + 0.5).to_u64()
     if frames == 0 { return stop("The scene is shorter than one frame.")? }
     say("${pocketlux.gpu.chip()}, encoder $encoder, $frames frames at ${scene.width} x ${scene.height}")
@@ -187,7 +260,7 @@ fn render(path: str, out: str, chip: str, encoder: str, quality: u32) needs { st
     let told = start
     let f = pocketlux.stage.Frame.new()
     for i in 0..frames {
-        pocketlux.stage.compose(scene, mut items, i.to_f32() / scene.fps.to_f32(), mut f)
+        pocketlux.stage.compose(scene, mut loaded.items, loaded.soft, i.to_f32() / scene.fps.to_f32(), mut f)
         // Draw ahead while FFmpeg works on the frame before.
         if pocketlux.gpu.waiting() == pocketlux.gpu.slots() { pocketlux.gpu.take_to_encoder()? }
         pocketlux.gpu.frame(f.globals, f.instances, f.draws)?
@@ -200,7 +273,7 @@ fn render(path: str, out: str, chip: str, encoder: str, quality: u32) needs { st
     while pocketlux.gpu.waiting() > 0 { pocketlux.gpu.take_to_encoder()? }
     pocketlux.gpu.encoder_close()?
     let took = seconds_since(start)
-    say("Saved $out in ${tenths(took)} s, ${tenths(frames.to_f64() / took)} frames per second")
+    say("Saved $out in ${tenths(took)} s, ${tenths(frames.to_f64() / took)} frames per second, at most ${pocketlux.gpu.peak_memory()} MB of memory")
     pocketlux.gpu.close()
 }
 
@@ -208,9 +281,9 @@ fn still(path: str, out: str, at: str, chip: str) needs { std.sys.Fs, std.sys.St
     let scene = load(path)?
     let time = try { std.num.parse_f64(at)? } catch { _ => return stop("--at must be a number of seconds.")? }
     pocketlux.gpu.open(scene.width, scene.height, want(chip)?, false)?
-    let items = upload(path, scene)?
+    let loaded = upload(path, scene)?
     let f = pocketlux.stage.Frame.new()
-    pocketlux.stage.compose(scene, mut items, time.to_f32(), mut f)
+    pocketlux.stage.compose(scene, mut loaded.items, loaded.soft, time.to_f32(), mut f)
     pocketlux.gpu.frame(f.globals, f.instances, f.draws)?
     let pixels: Vec<u8> = Vec.filled(scene.width.to_u64() * scene.height.to_u64() * 4, 255)
     pocketlux.gpu.take(mut pixels)?
@@ -229,7 +302,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, pocketlux.gpu.Na
         match cli.parse_versioned<Cli>("pocketlux", VERSION, args)? {
             .Render { scene, out, gpu, encoder, quality } => render(scene, named(out, scene, "mp4"), gpu, encoder, quality)?
             .Still { scene, out, at, gpu } => still(scene, named(out, scene, "png"), at, gpu)?
-            .Check(scene) => { let _ = load(scene)?; say("$scene is ready to render.") }
+            .Check(scene) => { check(scene, load(scene)?)?; say("$scene is ready to render.") }
             .Gpu(gpu) => {
                 pocketlux.gpu.open(64, 64, want(gpu)?, false)?
                 say(pocketlux.gpu.chip())

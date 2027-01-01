@@ -1,0 +1,92 @@
+/// Reads Radiance .hdr pictures, the usual format for photographed skies.
+namespace pocketlux.hdr
+
+@derive(Show, Eq)
+pub struct Error { message: str }
+
+pub struct Sky {
+    w: u32
+    h: u32
+    /// Four numbers per pixel; the fourth is unused.
+    pixels: Vec<f32>
+}
+
+priv fn bad<T>() -> T fails { Error } { fail Error { message: "This is not a Radiance .hdr picture." } }
+
+priv fn line(b: [u8], mut at: u64) -> str fails { Error } {
+    let start = at
+    while at < b.len() && b[at] != '\n' { at += 1 }
+    if at >= b.len() { return bad()? }
+    at += 1
+    std.text.from_utf8_lossy(b[start..at - 1])
+}
+
+pub fn read(b: [u8]) -> Sky fails { Error } {
+    let at: u64 = 0
+    if !line(b, mut at)?.starts_with("#?") { return bad()? }
+    while line(b, mut at)? != "" {}
+    let size: Vec<str> = [p.clone() for p in line(b, mut at)?.split(" ")]
+    if size.len() != 4 || size[0] != "-Y" || size[2] != "+X" { return bad()? }
+    let h = try { std.num.parse_u64(size[1])? } catch { _ => return bad()? }
+    let w = try { std.num.parse_u64(size[3])? } catch { _ => return bad()? }
+    if w < 8 || w > 16384 || h == 0 || h > 16384 { return fail_size()? }
+    let pixels: Vec<f32> = Vec.with_capacity(w * h * 4)
+    let row: Vec<u8> = Vec.filled(w * 4, 0)
+    // Two to a power, looked up instead of worked out for every pixel.
+    let power: Vec<f32> = [std.f32.from_bits(if e < 10 { 0 } else if e > 255 { 0 } else { (e - 9).to_u32() << 23 }) for e in 0..256u64]
+    for _ in 0..h {
+        if at + 4 > b.len() || b[at] != 2 || b[at + 1] != 2 || b[at + 2].to_u64() * 256 + b[at + 3].to_u64() != w { return bad()? }
+        at += 4
+        for c in 0..4u64 {
+            let x: u64 = 0
+            while x < w {
+                if at >= b.len() { return bad()? }
+                let n = b[at].to_u64()
+                at += 1
+                if n > 128 {
+                    if x + n - 128 > w || at >= b.len() { return bad()? }
+                    for _ in 0..n - 128 { row[c * w + x] = b[at]; x += 1 }
+                    at += 1
+                } else {
+                    if n == 0 || x + n > w || at + n > b.len() { return bad()? }
+                    for _ in 0..n { row[c * w + x] = b[at]; x += 1; at += 1 }
+                }
+            }
+        }
+        for x in 0..w {
+            let scale = power[row[3 * w + x].to_u64()]
+            for c in 0..3u64 { pixels.push(row[c * w + x].to_f32() * scale) }
+            pixels.push(1.0)
+        }
+    }
+    Sky { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+priv fn fail_size<T>() -> T fails { Error } { fail Error { message: "The sky picture must be from 8 to 16384 pixels wide." } }
+
+/// The light a matte surface gets from the whole sky, as nine colours to weigh by its direction.
+pub fn soft_light(s: Sky) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = [math.Vec3.ZERO for _ in 0..9u64]
+    // Every fourth pixel is plenty: only the broad shape matters.
+    let step: u64 = if s.w > 512 { 4 } else { 1 }
+    let (w, h) = (s.w.to_u64() / step, s.h.to_u64() / step)
+    let pi: f32 = 3.1415927
+    let total: f32 = 0.0
+    for y in 0..h {
+        let up = (0.5 - (y.to_f32() + 0.5) / h.to_f32()) * pi
+        let area = up.cos()
+        for x in 0..w {
+            let around = ((x.to_f32() + 0.5) / w.to_f32() - 0.5) * 2.0 * pi
+            let d = math.Vec3.new(around.cos() * up.cos(), up.sin(), around.sin() * up.cos())
+            let i = (y * step * s.w.to_u64() + x * step) * 4
+            let light = math.Vec3.new(s.pixels[i], s.pixels[i + 1], s.pixels[i + 2]).scale(area)
+            total += area
+            let shape: [f32; 9] = [1.0, d.y, d.z, d.x, d.x * d.y, d.y * d.z, 3.0 * d.z * d.z - 1.0, d.x * d.z, d.x * d.x - d.y * d.y]
+            for j in 0..9u64 { out[j] = out[j].add(light.scale(shape[j])) }
+        }
+    }
+    // Squared harmonic constants times how much a matte surface blurs each order.
+    let weight: Vec<f32> = [0.0795775, 0.1591549, 0.1591549, 0.1591549, 0.2984155, 0.2984155, 0.024868, 0.2984155, 0.0746039]
+    for j in 0..9u64 { out[j] = out[j].scale(weight[j] * 4.0 * pi / total) }
+    out
+}

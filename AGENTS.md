@@ -3,7 +3,7 @@
 Instructions for AI agents. Work in this loop:
 
 1. Write a scene file (JSON, below).
-2. `pocketlux check scene.json` lists every mistake at once. Fix them all.
+2. `pocketlux check scene.json` lists mistakes in the scene, then any picture or model it cannot open. Fix them all.
 3. `pocketlux still scene.json --at 1.5 -o look.png` draws one moment in about a second. **Look at the picture.**
    Check the start, the middle and the end before rendering.
 4. `pocketlux render scene.json -o video.mp4`. Progress goes to stderr. Exit code 0 means the video is complete.
@@ -36,9 +36,15 @@ colours are linear 0 to 1, times are seconds.
   `position`, `target` or `fov` of `"camera"`.
 - `ease` shapes the way to the next key: `smooth` (default), `linear`, `in`, `out`, `hold`.
 - At most 16 lights. Only the sun casts shadows.
+- For realistic light, give `sky` a `"picture"`: a 360 degree `.hdr` file, for example from [Poly Haven](https://polyhaven.com/hdris).
+  It lights the scene, shows in the background and appears in shiny surfaces. `"turn"` rotates it in degrees. Aim `sun` at the
+  brightest spot in the picture so the shadows agree with it.
 
 ## From Blender
 
-`blender -b file.blend --python-expr "import bpy; bpy.ops.export_scene.gltf(filepath='scene.glb', export_apply=True)"`
+`blender -b file.blend --python-expr "import bpy; bpy.ops.export_scene.gltf(filepath='scene.glb', export_apply=True, export_animation_mode='SCENE', export_anim_scene_split_object=False, export_anim_slide_to_zero=True)"`
+
+The last three settings keep everything that moves in one clip that starts at 0. Colour, normal, roughness and metal pictures
+come across, and so do leaves with cut-out edges. Shrink pictures above 2K: laptops share memory between graphics and everything else.
 
 Blender's `(x, y, z)` becomes `(x, z, -y)` here.

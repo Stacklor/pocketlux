@@ -9,20 +9,22 @@
 #include <string.h>
 
 #define SLOTS 3          // frames in flight: the GPU never waits for the encoder
-#define SHADOW_SIZE 2048
+#define SHADOW_SIZE 4096
 #define MAX_MESHES 65536
 #define MAX_TEXTURES 4096
+#define MAX_MATERIALS 16384
 #define GLOBALS_BYTES 1024
 #define VERTEX_BYTES 32    // position, normal, uv
 #define INSTANCE_BYTES 80  // 3x4 matrix, colour, material
-#define DRAW_WORDS 5       // mesh, texture, first instance, count, flags
+#define DRAW_WORDS 5       // mesh, material, first instance, count, flags
+enum { GLASS = 1, CUTOUT = 2, UNSEEN = 4 };
 
 typedef struct { WGPUBuffer vertices, indices; uint32_t count; } Mesh;
-typedef struct { WGPUTexture texture; WGPUBindGroup group; } Texture;
+typedef struct { WGPUTexture texture; WGPUTextureView view; } Texture;
 typedef struct {
     WGPUBuffer globals, instances, pixels;
     uint64_t instance_bytes;
-    WGPUBindGroup main_group, shadow_group;
+    WGPUBindGroup main_group, shadow_group, shade_group;
     bool busy, mapped, failed;
 } Slot;
 
@@ -33,16 +35,18 @@ static struct {
     WGPUQueue queue;
     uint32_t width, height;
     bool video;  // NV12 for the encoder, otherwise RGBA
-    WGPUSampler linear, compare;
-    WGPUBindGroupLayout main_layout, shadow_layout, texture_layout, post_layout;
-    WGPURenderPipeline solid, glass, sky, shadow, tone, luma, chroma;
-    WGPUTexture color_ms, color, depth_ms, shadow_map, ldr, y_plane, uv_plane;
-    WGPUTextureView color_ms_view, color_view, depth_view, shadow_view, ldr_view, y_view, uv_view;
+    WGPUSampler linear, compare, around;
+    WGPUBindGroupLayout main_layout, shadow_layout, texture_layout, material_layout, shade_layout;
+    WGPURenderPipeline solid, cutout, glass, sky, shadow, shadow_cutout, depth, depth_cutout, shade, tone, luma, chroma;
+    WGPUTexture color_ms, color, depth_ms, shadow_map, near_depth, shade_map, panorama, ldr, y_plane, uv_plane;
+    WGPUTextureView color_ms_view, color_view, depth_view, shadow_view, near_depth_view, shade_view, panorama_view, ldr_view, y_view, uv_view;
     WGPUBindGroup tone_group, yuv_group;
     Mesh *meshes;
     uint32_t mesh_count;
     Texture *textures;
     uint32_t texture_count;
+    WGPUBindGroup *materials;
+    uint32_t material_count;
     Slot slots[SLOTS];
     uint32_t head, in_flight;
     char info[512];
@@ -145,7 +149,7 @@ typedef struct {
     const char *vertex, *fragment;
     WGPUBindGroupLayout layouts[2];
     uint32_t layout_count;
-    bool meshes, two_sided, blend, depth_write, depth_test;
+    bool meshes, blend, depth_write, depth_test, soft_edges, bias;
     WGPUTextureFormat color, depth;
     uint32_t samples;
 } Kind;
@@ -170,19 +174,19 @@ static WGPURenderPipeline pipeline(WGPUShaderModule module, Kind k) {
         .color = {WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha},
         .alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha}};
     WGPUColorTargetState target = {.format = k.color, .blend = k.blend ? &blend : NULL, .writeMask = WGPUColorWriteMask_All};
-    WGPUFragmentState fragment = {.module = module, .entryPoint = k.fragment ? text(k.fragment) : text(""), .targetCount = 1, .targets = &target};
+    WGPUFragmentState fragment = {.module = module, .entryPoint = k.fragment ? text(k.fragment) : text(""), .targetCount = k.color == WGPUTextureFormat_Undefined ? 0 : 1, .targets = &target};
     WGPUDepthStencilState depth = {
         .format = k.depth,
         .depthWriteEnabled = k.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False,
         .depthCompare = k.depth_test ? WGPUCompareFunction_LessEqual : WGPUCompareFunction_Always,
         .stencilFront = {.compare = WGPUCompareFunction_Always}, .stencilBack = {.compare = WGPUCompareFunction_Always},
-        .depthBias = k.fragment ? 0 : 2, .depthBiasSlopeScale = k.fragment ? 0.f : 2.f};
+        .depthBias = k.bias ? 2 : 0, .depthBiasSlopeScale = k.bias ? 2.f : 0.f};
     WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(G.device, &(WGPURenderPipelineDescriptor){
         .layout = pl,
         .vertex = {.module = module, .entryPoint = text(k.vertex), .bufferCount = k.meshes ? 2 : 0, .buffers = buffers},
         .primitive = {.topology = WGPUPrimitiveTopology_TriangleList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None},
         .depthStencil = k.depth == WGPUTextureFormat_Undefined ? NULL : &depth,
-        .multisample = {.count = k.samples, .mask = 0xFFFFFFFF},
+        .multisample = {.count = k.samples, .mask = 0xFFFFFFFF, .alphaToCoverageEnabled = k.soft_edges},
         .fragment = k.fragment ? &fragment : NULL});
     wgpuPipelineLayoutRelease(pl);
     return p;
@@ -202,7 +206,8 @@ int plx_open(uint32_t width, uint32_t height, uint32_t want, uint32_t video, con
     G.width = width; G.height = height; G.video = video != 0;
     G.meshes = calloc(MAX_MESHES, sizeof *G.meshes);
     G.textures = calloc(MAX_TEXTURES, sizeof *G.textures);
-    if (!G.meshes || !G.textures) return fail("Out of memory.");
+    G.materials = calloc(MAX_MATERIALS, sizeof *G.materials);
+    if (!G.meshes || !G.textures || !G.materials) return fail("Out of memory.");
     G.instance = wgpuCreateInstance(NULL);
     if (!G.instance) return fail("Could not start the graphics library.");
     if (pick_adapter(want)) return -1;
@@ -225,29 +230,52 @@ int plx_open(uint32_t width, uint32_t height, uint32_t want, uint32_t video, con
         .addressModeU = WGPUAddressMode_Repeat, .addressModeV = WGPUAddressMode_Repeat, .addressModeW = WGPUAddressMode_Repeat,
         .magFilter = WGPUFilterMode_Linear, .minFilter = WGPUFilterMode_Linear, .mipmapFilter = WGPUMipmapFilterMode_Linear,
         .lodMaxClamp = 32, .maxAnisotropy = 4});
+    // Wraps sideways only, for the panorama.
+    G.around = wgpuDeviceCreateSampler(G.device, &(WGPUSamplerDescriptor){
+        .addressModeU = WGPUAddressMode_Repeat, .addressModeV = WGPUAddressMode_ClampToEdge, .addressModeW = WGPUAddressMode_ClampToEdge,
+        .magFilter = WGPUFilterMode_Linear, .minFilter = WGPUFilterMode_Linear, .mipmapFilter = WGPUMipmapFilterMode_Linear,
+        .lodMaxClamp = 32, .maxAnisotropy = 1});
     G.compare = wgpuDeviceCreateSampler(G.device, &(WGPUSamplerDescriptor){
         .addressModeU = WGPUAddressMode_ClampToEdge, .addressModeV = WGPUAddressMode_ClampToEdge, .addressModeW = WGPUAddressMode_ClampToEdge,
         .magFilter = WGPUFilterMode_Linear, .minFilter = WGPUFilterMode_Linear, .mipmapFilter = WGPUMipmapFilterMode_Nearest,
         .lodMaxClamp = 1, .compare = WGPUCompareFunction_LessEqual, .maxAnisotropy = 1});
 
+    const WGPUTextureBindingLayout COLOUR = {.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D};
+    const WGPUSamplerBindingLayout SMOOTH = {.type = WGPUSamplerBindingType_Filtering};
     G.shadow_layout = layout(&GLOBALS_ENTRY, 1);
     G.main_layout = layout((WGPUBindGroupLayoutEntry[]){GLOBALS_ENTRY,
         {.binding = 1, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D}},
-        {.binding = 2, .visibility = WGPUShaderStage_Fragment, .sampler = {.type = WGPUSamplerBindingType_Comparison}}}, 3);
+        {.binding = 2, .visibility = WGPUShaderStage_Fragment, .sampler = {.type = WGPUSamplerBindingType_Comparison}},
+        {.binding = 3, .visibility = WGPUShaderStage_Fragment, .texture = COLOUR}, {.binding = 4, .visibility = WGPUShaderStage_Fragment, .sampler = SMOOTH},
+        {.binding = 5, .visibility = WGPUShaderStage_Fragment, .texture = COLOUR}}, 6);
+    G.shade_layout = layout((WGPUBindGroupLayoutEntry[]){GLOBALS_ENTRY,
+        {.binding = 1, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D}}}, 2);
+    G.material_layout = layout((WGPUBindGroupLayoutEntry[]){
+        {.binding = 0, .visibility = WGPUShaderStage_Fragment, .texture = COLOUR}, {.binding = 1, .visibility = WGPUShaderStage_Fragment, .sampler = SMOOTH},
+        {.binding = 2, .visibility = WGPUShaderStage_Fragment, .texture = COLOUR}, {.binding = 3, .visibility = WGPUShaderStage_Fragment, .texture = COLOUR}}, 4);
     G.texture_layout = layout((WGPUBindGroupLayoutEntry[]){
-        {.binding = 0, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D}},
-        {.binding = 1, .visibility = WGPUShaderStage_Fragment, .sampler = {.type = WGPUSamplerBindingType_Filtering}}}, 2);
+        {.binding = 0, .visibility = WGPUShaderStage_Fragment, .texture = COLOUR}, {.binding = 1, .visibility = WGPUShaderStage_Fragment, .sampler = SMOOTH}}, 2);
 
     const WGPUTextureFormat HDR = WGPUTextureFormat_RGBA16Float, DEPTH = WGPUTextureFormat_Depth32Float, RGBA = WGPUTextureFormat_RGBA8Unorm;
-    Kind solid = {.vertex = "mesh_vertex", .fragment = "mesh_fragment", .layouts = {G.main_layout, G.texture_layout}, .layout_count = 2,
+    Kind solid = {.vertex = "mesh_vertex", .fragment = "mesh_fragment", .layouts = {G.main_layout, G.material_layout}, .layout_count = 2,
         .meshes = true, .depth_write = true, .depth_test = true, .color = HDR, .depth = DEPTH, .samples = 4};
     G.solid = pipeline(module, solid);
+    Kind cutout = solid; cutout.fragment = "cutout_fragment"; cutout.soft_edges = true;
+    G.cutout = pipeline(module, cutout);
     Kind glass = solid; glass.blend = true; glass.depth_write = false;
     G.glass = pipeline(module, glass);
     G.sky = pipeline(module, (Kind){.vertex = "sky_vertex", .fragment = "sky_fragment", .layouts = {G.main_layout}, .layout_count = 1,
         .depth_test = true, .color = HDR, .depth = DEPTH, .samples = 4});
-    G.shadow = pipeline(module, (Kind){.vertex = "shadow_vertex", .layouts = {G.shadow_layout}, .layout_count = 1,
-        .meshes = true, .depth_write = true, .depth_test = true, .depth = DEPTH, .samples = 1});
+    Kind shadow = {.vertex = "shadow_vertex", .layouts = {G.shadow_layout, G.material_layout}, .layout_count = 2,
+        .meshes = true, .depth_write = true, .depth_test = true, .bias = true, .depth = DEPTH, .samples = 1};
+    G.shadow = pipeline(module, shadow);
+    Kind shadow_cutout = shadow; shadow_cutout.vertex = "shadow_cutout_vertex"; shadow_cutout.fragment = "hole_fragment";
+    G.shadow_cutout = pipeline(module, shadow_cutout);
+    Kind near_depth = shadow; near_depth.vertex = "depth_vertex"; near_depth.bias = false;
+    G.depth = pipeline(module, near_depth);
+    Kind depth_cutout = near_depth; depth_cutout.vertex = "depth_cutout_vertex"; depth_cutout.fragment = "hole_fragment";
+    G.depth_cutout = pipeline(module, depth_cutout);
+    G.shade = pipeline(module, (Kind){.vertex = "full_vertex", .fragment = "shade_fragment", .layouts = {G.shade_layout}, .layout_count = 1, .color = WGPUTextureFormat_R8Unorm, .samples = 1});
     G.tone = pipeline(module, (Kind){.vertex = "full_vertex", .fragment = "tone_fragment", .layouts = {G.texture_layout}, .layout_count = 1, .color = RGBA, .samples = 1});
     G.luma = pipeline(module, (Kind){.vertex = "full_vertex", .fragment = "luma_fragment", .layouts = {G.texture_layout}, .layout_count = 1, .color = WGPUTextureFormat_R8Unorm, .samples = 1});
     G.chroma = pipeline(module, (Kind){.vertex = "full_vertex", .fragment = "chroma_fragment", .layouts = {G.texture_layout}, .layout_count = 1, .color = WGPUTextureFormat_RG8Unorm, .samples = 1});
@@ -258,6 +286,9 @@ int plx_open(uint32_t width, uint32_t height, uint32_t want, uint32_t video, con
     G.color = texture(width, height, HDR, 1, DRAW | READ, &G.color_view);
     G.depth_ms = texture(width, height, DEPTH, 4, DRAW, &G.depth_view);
     G.shadow_map = texture(SHADOW_SIZE, SHADOW_SIZE, DEPTH, 1, DRAW | READ, &G.shadow_view);
+    // Contact shadows are worked out at half size: a quarter of the work, and they are soft anyway.
+    G.near_depth = texture((width + 1) / 2, (height + 1) / 2, DEPTH, 1, DRAW | READ, &G.near_depth_view);
+    G.shade_map = texture((width + 1) / 2, (height + 1) / 2, WGPUTextureFormat_R8Unorm, 1, DRAW | READ, &G.shade_view);
     G.ldr = texture(width, height, RGBA, 1, DRAW | READ | COPY, &G.ldr_view);
     if (G.video) {
         G.y_plane = texture(width, height, WGPUTextureFormat_R8Unorm, 1, DRAW | COPY, &G.y_view);
@@ -272,10 +303,14 @@ int plx_open(uint32_t width, uint32_t height, uint32_t want, uint32_t video, con
         s->pixels = buffer(frame_bytes(), WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
         WGPUBindGroupEntry g = {.binding = 0, .buffer = s->globals, .size = GLOBALS_BYTES};
         s->shadow_group = group(G.shadow_layout, &g, 1);
-        s->main_group = group(G.main_layout, (WGPUBindGroupEntry[]){g, {.binding = 1, .textureView = G.shadow_view}, {.binding = 2, .sampler = G.compare}}, 3);
+        s->shade_group = group(G.shade_layout, (WGPUBindGroupEntry[]){g, {.binding = 1, .textureView = G.near_depth_view}}, 2);
     }
-    const uint8_t white[4] = {255, 255, 255, 255};
-    plx_texture(1, 1, white, 4);  // texture 0
+    const uint8_t white[4] = {255, 255, 255, 255}, flat[4] = {128, 128, 255, 255};
+    const float black[4] = {0, 0, 0, 1};
+    plx_texture(1, 1, white, 4, 1);  // texture 0: no picture
+    plx_texture(1, 1, flat, 4, 0);   // texture 1: no bumps
+    plx_material(0, 1, 0);           // material 0: plain
+    if (plx_panorama(1, 1, black, 4)) return -1;
     wgpuDevicePoll(G.device, false, NULL);
     return G.error[0] ? -1 : 0;
 }
@@ -294,7 +329,7 @@ int64_t plx_mesh(const float *vertices, size_t floats, const uint32_t *indices, 
 
 // Colour textures. Mip levels are averaged in linear light, so detail does not
 // shimmer or darken far away.
-int64_t plx_texture(uint32_t w, uint32_t h, const uint8_t *rgba, size_t bytes) {
+int64_t plx_texture(uint32_t w, uint32_t h, const uint8_t *rgba, size_t bytes, uint32_t is_color) {
     if (G.texture_count == MAX_TEXTURES) return fail("Too many textures.");
     if (!w || !h || bytes != (size_t)w * h * 4) return fail("A texture has the wrong size.");
     static float to_linear[256];
@@ -305,7 +340,7 @@ int64_t plx_texture(uint32_t w, uint32_t h, const uint8_t *rgba, size_t bytes) {
     Texture *t = &G.textures[G.texture_count];
     t->texture = wgpuDeviceCreateTexture(G.device, &(WGPUTextureDescriptor){
         .usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, .dimension = WGPUTextureDimension_2D, .size = {w, h, 1},
-        .format = WGPUTextureFormat_RGBA8UnormSrgb, .mipLevelCount = levels, .sampleCount = 1});
+        .format = is_color ? WGPUTextureFormat_RGBA8UnormSrgb : WGPUTextureFormat_RGBA8Unorm, .mipLevelCount = levels, .sampleCount = 1});
     const uint8_t *from = rgba;
     uint8_t *owned = NULL;
     for (uint32_t level = 0;; level++) {
@@ -319,7 +354,7 @@ int64_t plx_texture(uint32_t w, uint32_t h, const uint8_t *rgba, size_t bytes) {
             uint32_t x0 = x * 2 < w ? x * 2 : w - 1, x1 = x0 + 1 < w ? x0 + 1 : x0, y0 = y * 2 < h ? y * 2 : h - 1, y1 = y0 + 1 < h ? y0 + 1 : y0;
             uint8_t a = from[(y0 * (size_t)w + x0) * 4 + c], b = from[(y0 * (size_t)w + x1) * 4 + c], d = from[(y1 * (size_t)w + x0) * 4 + c], e = from[(y1 * (size_t)w + x1) * 4 + c];
             float v;
-            if (c == 3) v = (a + b + d + e) / 4.f;
+            if (c == 3 || !is_color) v = (a + b + d + e) / 4.f;
             else {
                 v = (to_linear[a] + to_linear[b] + to_linear[d] + to_linear[e]) / 4;
                 v = 255 * (v <= .0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - .055f);
@@ -330,10 +365,62 @@ int64_t plx_texture(uint32_t w, uint32_t h, const uint8_t *rgba, size_t bytes) {
         from = owned = next; w = nw; h = nh;
     }
     free(owned);
-    WGPUTextureView view = wgpuTextureCreateView(t->texture, NULL);
-    t->group = group(G.texture_layout, (WGPUBindGroupEntry[]){{.binding = 0, .textureView = view}, {.binding = 1, .sampler = G.linear}}, 2);
-    wgpuTextureViewRelease(view);
+    t->view = wgpuTextureCreateView(t->texture, NULL);
     return G.error[0] ? -1 : G.texture_count++;
+}
+
+int64_t plx_material(uint32_t color, uint32_t bumps, uint32_t surface) {
+    if (G.material_count == MAX_MATERIALS) return fail("Too many materials.");
+    if (color >= G.texture_count || bumps >= G.texture_count || surface >= G.texture_count) return fail("Internal: a material points at a missing texture.");
+    G.materials[G.material_count] = group(G.material_layout, (WGPUBindGroupEntry[]){
+        {.binding = 0, .textureView = G.textures[color].view}, {.binding = 1, .sampler = G.linear},
+        {.binding = 2, .textureView = G.textures[bumps].view}, {.binding = 3, .textureView = G.textures[surface].view}}, 4);
+    return G.error[0] ? -1 : G.material_count++;
+}
+
+static uint16_t half(float f) {
+    if (!(f > 0)) return 0;
+    if (f > 65000) f = 65000;
+    union { float f; uint32_t u; } v = {f};
+    int e = (int)(v.u >> 23) - 112;
+    if (e <= 0) return e < -10 ? 0 : (uint16_t)(((v.u & 0x7FFFFF) | 0x800000) >> (14 - e));
+    return (uint16_t)(e << 10 | (v.u & 0x7FFFFF) >> 13);
+}
+
+// The sky all around, as a 2:1 picture. Its smaller copies stand in for rough reflections.
+int plx_panorama(uint32_t w, uint32_t h, const float *rgba, size_t floats) {
+    if (!w || !h || floats != (size_t)w * h * 4) return fail("The sky picture has the wrong size.");
+    uint32_t levels = 1;
+    for (uint32_t m = w > h ? w : h; m > 1; m >>= 1) levels++;
+    G.panorama = wgpuDeviceCreateTexture(G.device, &(WGPUTextureDescriptor){
+        .usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, .dimension = WGPUTextureDimension_2D, .size = {w, h, 1},
+        .format = WGPUTextureFormat_RGBA16Float, .mipLevelCount = levels, .sampleCount = 1});
+    float *now = malloc(floats * 4);
+    uint16_t *small = malloc(floats * 2);
+    if (!now || !small) { free(now); free(small); return fail("Out of memory."); }
+    memcpy(now, rgba, floats * 4);
+    for (uint32_t level = 0;; level++) {
+        for (size_t i = 0; i < (size_t)w * h * 4; i++) small[i] = half(now[i]);
+        wgpuQueueWriteTexture(G.queue, &(WGPUTexelCopyTextureInfo){.texture = G.panorama, .mipLevel = level}, small, (size_t)w * h * 8,
+            &(WGPUTexelCopyBufferLayout){.bytesPerRow = w * 8, .rowsPerImage = h}, &(WGPUExtent3D){w, h, 1});
+        if (level + 1 == levels) break;
+        // Averaging in place is safe: each result lands before its sources.
+        uint32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
+        for (uint32_t y = 0; y < nh; y++) for (uint32_t x = 0; x < nw; x++) for (int c = 0; c < 4; c++) {
+            size_t x0 = x * 2 < w ? x * 2 : w - 1, x1 = x0 + 1 < w ? x0 + 1 : x0, y0 = y * 2 < h ? y * 2 : h - 1, y1 = y0 + 1 < h ? y0 + 1 : y0;
+            now[(y * (size_t)nw + x) * 4 + c] = (now[(y0 * w + x0) * 4 + c] + now[(y0 * w + x1) * 4 + c] + now[(y1 * w + x0) * 4 + c] + now[(y1 * w + x1) * 4 + c]) / 4;
+        }
+        w = nw; h = nh;
+    }
+    free(now); free(small);
+    G.panorama_view = wgpuTextureCreateView(G.panorama, NULL);
+    for (int i = 0; i < SLOTS; i++) {
+        Slot *s = &G.slots[i];
+        s->main_group = group(G.main_layout, (WGPUBindGroupEntry[]){{.binding = 0, .buffer = s->globals, .size = GLOBALS_BYTES},
+            {.binding = 1, .textureView = G.shadow_view}, {.binding = 2, .sampler = G.compare},
+            {.binding = 3, .textureView = G.panorama_view}, {.binding = 4, .sampler = G.around}, {.binding = 5, .textureView = G.shade_view}}, 6);
+    }
+    return G.error[0] ? -1 : 0;
 }
 
 static void on_mapped(WGPUMapAsyncStatus status, WGPUStringView m, void *slot, void *b) {
@@ -354,17 +441,32 @@ static void full_screen(WGPUCommandEncoder e, WGPUTextureView target, WGPURender
     wgpuRenderPassEncoderRelease(pass);
 }
 
-static void meshes(WGPURenderPassEncoder pass, const uint32_t *draws, size_t n, bool shadow, uint32_t flags) {
+// Draws the meshes whose flags, under `mask`, equal `want`.
+static void meshes(WGPURenderPassEncoder pass, const uint32_t *draws, size_t n, uint32_t mask, uint32_t want) {
+    uint32_t last = UINT32_MAX;
     for (size_t i = 0; i < n; i++, draws += DRAW_WORDS) {
-        uint32_t mesh = draws[0], tex = draws[1];
-        // Flag 1: see-through. Flag 4: out of the camera's sight, drawn for its shadow only.
-        if (shadow ? (draws[4] & 1) != 0 : (draws[4] & 1) != flags || (draws[4] & 4)) continue;
-        Mesh *m = &G.meshes[mesh];
-        if (!shadow) wgpuRenderPassEncoderSetBindGroup(pass, 1, G.textures[tex].group, 0, NULL);
+        if ((draws[4] & mask) != want) continue;
+        Mesh *m = &G.meshes[draws[0]];
+        if (draws[1] != last) wgpuRenderPassEncoderSetBindGroup(pass, 1, G.materials[draws[1]], 0, NULL);
+        last = draws[1];
         wgpuRenderPassEncoderSetVertexBuffer(pass, 0, m->vertices, 0, WGPU_WHOLE_SIZE);
         wgpuRenderPassEncoderSetIndexBuffer(pass, m->indices, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
         wgpuRenderPassEncoderDrawIndexed(pass, m->count, draws[3], 0, 0, draws[2]);
     }
+}
+
+// Depth only: from the sun for shadows, or from the camera for contact shadows.
+static void depth_pass(WGPUCommandEncoder e, WGPUTextureView target, Slot *s, WGPURenderPipeline solid, WGPURenderPipeline cutout, const uint32_t *draws, size_t n, uint32_t skip) {
+    WGPURenderPassDepthStencilAttachment depth = {.view = target, .depthLoadOp = WGPULoadOp_Clear, .depthStoreOp = WGPUStoreOp_Store, .depthClearValue = 1};
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(e, &(WGPURenderPassDescriptor){.depthStencilAttachment = &depth});
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, s->shadow_group, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 1, s->instances, 0, WGPU_WHOLE_SIZE);
+    wgpuRenderPassEncoderSetPipeline(pass, solid);
+    meshes(pass, draws, n, skip | CUTOUT, 0);
+    wgpuRenderPassEncoderSetPipeline(pass, cutout);
+    meshes(pass, draws, n, skip | CUTOUT, CUTOUT);
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
 }
 
 // Draws one frame and starts reading it back. Take a frame first when `plx_waiting` is full.
@@ -375,7 +477,7 @@ int plx_frame(const float *globals, size_t global_floats, const float *instances
     if (global_floats * 4 > GLOBALS_BYTES) return fail("Internal: too many globals.");
     for (size_t i = 0; i < n; i++) {
         const uint32_t *d = draws + i * DRAW_WORDS;
-        if (d[0] >= G.mesh_count || d[1] >= G.texture_count || (uint64_t)d[2] + d[3] > count) return fail("Internal: a draw points outside its data.");
+        if (d[0] >= G.mesh_count || d[1] >= G.material_count || (uint64_t)d[2] + d[3] > count) return fail("Internal: a draw points outside its data.");
     }
     Slot *s = &G.slots[G.head];
     if (s->instance_bytes < bytes || !s->instances) {
@@ -387,29 +489,26 @@ int plx_frame(const float *globals, size_t global_floats, const float *instances
     if (bytes) wgpuQueueWriteBuffer(G.queue, s->instances, 0, instances, bytes);
 
     WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(G.device, NULL);
-    WGPURenderPassDepthStencilAttachment shadow = {.view = G.shadow_view, .depthLoadOp = WGPULoadOp_Clear, .depthStoreOp = WGPUStoreOp_Store, .depthClearValue = 1};
-    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(e, &(WGPURenderPassDescriptor){.depthStencilAttachment = &shadow});
-    wgpuRenderPassEncoderSetPipeline(pass, G.shadow);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, s->shadow_group, 0, NULL);
-    wgpuRenderPassEncoderSetVertexBuffer(pass, 1, s->instances, 0, WGPU_WHOLE_SIZE);
-    meshes(pass, draws, n, true, 0);
-    wgpuRenderPassEncoderEnd(pass);
-    wgpuRenderPassEncoderRelease(pass);
+    depth_pass(e, G.shadow_view, s, G.shadow, G.shadow_cutout, draws, n, GLASS);
+    depth_pass(e, G.near_depth_view, s, G.depth, G.depth_cutout, draws, n, GLASS | UNSEEN);
+    full_screen(e, G.shade_view, G.shade, s->shade_group);
 
     // Multisampled colour and depth are discarded: integrated chips share memory
     // bandwidth with the processor, so nothing is written that is not needed.
     WGPURenderPassColorAttachment color = {.view = G.color_ms_view, .resolveTarget = G.color_view, .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
         .loadOp = WGPULoadOp_Clear, .storeOp = WGPUStoreOp_Discard};
     WGPURenderPassDepthStencilAttachment depth = {.view = G.depth_view, .depthLoadOp = WGPULoadOp_Clear, .depthStoreOp = WGPUStoreOp_Discard, .depthClearValue = 1};
-    pass = wgpuCommandEncoderBeginRenderPass(e, &(WGPURenderPassDescriptor){.colorAttachmentCount = 1, .colorAttachments = &color, .depthStencilAttachment = &depth});
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(e, &(WGPURenderPassDescriptor){.colorAttachmentCount = 1, .colorAttachments = &color, .depthStencilAttachment = &depth});
     wgpuRenderPassEncoderSetBindGroup(pass, 0, s->main_group, 0, NULL);
     wgpuRenderPassEncoderSetVertexBuffer(pass, 1, s->instances, 0, WGPU_WHOLE_SIZE);
     wgpuRenderPassEncoderSetPipeline(pass, G.solid);
-    meshes(pass, draws, n, false, 0);
+    meshes(pass, draws, n, GLASS | CUTOUT | UNSEEN, 0);
+    wgpuRenderPassEncoderSetPipeline(pass, G.cutout);
+    meshes(pass, draws, n, GLASS | CUTOUT | UNSEEN, CUTOUT);
     wgpuRenderPassEncoderSetPipeline(pass, G.sky);
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderSetPipeline(pass, G.glass);
-    meshes(pass, draws, n, false, 1);
+    meshes(pass, draws, n, GLASS | UNSEEN, GLASS);
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
@@ -468,6 +567,6 @@ int plx_take_to_encoder(void) { return take(NULL, 0); }
 void plx_close(void) {
     // The process is about to end; the driver frees the rest with the device.
     if (G.device) { wgpuDevicePoll(G.device, true, NULL); wgpuDeviceDestroy(G.device); }
-    free(G.meshes); free(G.textures);
-    G.meshes = NULL; G.textures = NULL; G.device = NULL;
+    free(G.meshes); free(G.textures); free(G.materials);
+    G.meshes = NULL; G.textures = NULL; G.materials = NULL; G.device = NULL;
 }

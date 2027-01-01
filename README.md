@@ -67,8 +67,8 @@ This is an early version. So far its speed has been measured only on the laptop 
 ## Use it
 
 You need [FFmpeg](https://ffmpeg.org) to make videos (`winget install Gyan.FFmpeg` on Windows). For Pocketlux
-itself, sign in to GitHub, open the newest green run under [Actions](https://github.com/Stacklor/pocketlux/actions) and download
-`pocketlux-windows`. Or [build it](#build-it).
+itself, download the Windows zip from [Releases](https://github.com/Stacklor/pocketlux/releases) and unzip it, or
+[build it](#build-it).
 
 ```
 pocketlux gpu                                  which graphics chip will be used

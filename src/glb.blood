@@ -1,0 +1,397 @@
+/// Reads GLB files, the format Blender exports with File > Export > glTF 2.0.
+namespace pocketlux.glb
+
+@derive(Show, Eq)
+pub struct Error { message: str }
+
+priv fn bad<T>(message: str) -> T fails { Error } { fail Error { message: message.clone() } }
+
+// ---------------------------------------------------------------- file layout
+
+@derive(std.Json)
+priv struct File {
+    scene: u64 = 0
+    scenes: Vec<Root> = []
+    nodes: Vec<Node> = []
+    meshes: Vec<MeshEntry> = []
+    materials: Vec<Material> = []
+    textures: Vec<TextureEntry> = []
+    images: Vec<ImageEntry> = []
+    accessors: Vec<Accessor> = []
+    bufferViews: Vec<View> = []
+    animations: Vec<Clip> = []
+    skins: Vec<Skin> = []
+    extensionsRequired: Vec<str> = []
+}
+@derive(std.Json)
+priv struct Root { nodes: Vec<u64> = [] }
+@derive(std.Json)
+priv struct Skin { joints: Vec<u64> = [] }
+@derive(std.Json)
+priv struct Node {
+    children: Vec<u64> = []
+    mesh: Option<u64> = .None
+    matrix: Vec<f32> = []
+    translation: Vec<f32> = []
+    rotation: Vec<f32> = []
+    scale: Vec<f32> = []
+}
+@derive(std.Json)
+priv struct MeshEntry { primitives: Vec<Primitive> }
+@derive(std.Json)
+priv struct Primitive {
+    attributes: Attributes
+    indices: Option<u64> = .None
+    material: Option<u64> = .None
+    mode: u32 = 4
+}
+@derive(std.Json)
+priv struct Attributes {
+    POSITION: Option<u64> = .None
+    NORMAL: Option<u64> = .None
+    TEXCOORD_0: Option<u64> = .None
+}
+@derive(std.Json)
+priv struct Material {
+    pbrMetallicRoughness: Pbr = Pbr {}
+    emissiveFactor: Vec<f32> = []
+    alphaMode: str = "OPAQUE"
+}
+@derive(std.Json)
+priv struct Pbr {
+    baseColorFactor: Vec<f32> = []
+    metallicFactor: f32 = 1.0
+    roughnessFactor: f32 = 1.0
+    baseColorTexture: Option<TextureRef> = .None
+}
+@derive(std.Json)
+priv struct TextureRef { index: u64 }
+@derive(std.Json)
+priv struct TextureEntry { source: Option<u64> = .None }
+@derive(std.Json)
+priv struct ImageEntry { bufferView: Option<u64> = .None }
+@derive(std.Json)
+priv struct Accessor {
+    bufferView: Option<u64> = .None
+    byteOffset: u64 = 0
+    componentType: u32
+    count: u64
+    @std.Json(rename: "type") kind: str
+    normalized: bool = false
+}
+@derive(std.Json)
+priv struct View {
+    byteOffset: u64 = 0
+    byteLength: u64
+    byteStride: u64 = 0
+}
+@derive(std.Json)
+priv struct Clip { channels: Vec<Channel>, samplers: Vec<Sampler> }
+@derive(std.Json)
+priv struct Channel { sampler: u64, target: Target }
+@derive(std.Json)
+priv struct Target { node: Option<u64> = .None, path: str }
+@derive(std.Json)
+priv struct Sampler { input: u64, output: u64, interpolation: str = "LINEAR" }
+
+// --------------------------------------------------------------------- result
+
+pub struct Model {
+    pieces: Vec<Piece>
+    pictures: Vec<image.Image>
+    nodes: Vec<Joint>
+    tracks: Vec<Track>
+    /// True when the file has a bone-deformed character, which is not supported yet.
+    has_bones: bool
+}
+
+pub struct Piece {
+    mesh: pocketlux.shapes.Mesh
+    node: u64
+    color: math.Vec4
+    surface: math.Vec3
+    /// Index into `pictures`.
+    picture: Option<u64>
+}
+
+/// One step in the file's tree. Parents come before children.
+@derive(Copy)
+pub struct Joint {
+    parent: Option<u64>
+    at: math.Vec3
+    turn: math.Quat
+    size: math.Vec3
+}
+
+@derive(Copy, Eq)
+priv enum Path { Move, Turn, Size }
+
+pub struct Track {
+    node: u64
+    path: Path
+    hold: bool
+    times: Vec<f32>
+    values: Vec<f32>
+}
+
+// -------------------------------------------------------------------- reading
+
+priv fn word(b: [u8], at: u64) -> u64 fails { Error } {
+    if at + 4 > b.len() { return bad("The GLB file is cut short.")? }
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+priv fn view_range(f: File, index: u64, bin: [u8]) -> (u64, u64) fails { Error } {
+    let .Some(v) = f.bufferViews.get_view(index) else { return bad("The GLB file points at missing data.")? }
+    if v.byteOffset > bin.len() || v.byteLength > bin.len() - v.byteOffset { return bad("The GLB file points outside its data.")? }
+    (v.byteOffset, v.byteLength)
+}
+
+/// Reads any numeric array as decimals, `width` per element.
+priv fn numbers(f: File, bin: [u8], index: u64, width: u64) -> Vec<f32> fails { Error } {
+    let .Some(a) = f.accessors.get_view(index) else { return bad("The GLB file points at a missing list.")? }
+    let have: u64 = match a.kind { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, _ => 0 }
+    if have != width { return bad("The GLB file has a list of the wrong kind.")? }
+    let size: u64 = match a.componentType { 5120 | 5121 => 1, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => 0 }
+    if size == 0 { return bad("The GLB file uses an unknown number type.")? }
+    let .Some(view_index) = a.bufferView else { return bad("This GLB is compressed or sparse. Export it again with compression off.")? }
+    let (start, length) = view_range(f, view_index, bin)?
+    let given = f.bufferViews[view_index].byteStride
+    let step = if given == 0 { size * width } else { given }
+    if a.count > 0 && (a.count > length || a.byteOffset + (a.count - 1) * step + size * width > length) {
+        return bad("The GLB file points outside its data.")?
+    }
+    let out: Vec<f32> = Vec.with_capacity(a.count * width)
+    for i in 0..a.count {
+        for c in 0..width {
+            let at = start + a.byteOffset + i * step + c * size
+            let x: f32 = match a.componentType {
+                5126 => std.f32.from_bits(word(bin, at)?.to_u32())
+                5125 => word(bin, at)?.to_f32()
+                5123 => (bin[at].to_u32() | (bin[at + 1].to_u32() << 8)).to_f32() / (if a.normalized { 65535.0 } else { 1.0 })
+                5122 => (bin[at].to_u32() | (bin[at + 1].to_u32() << 8)).to_i16().to_f32() / (if a.normalized { 32767.0 } else { 1.0 })
+                5121 => bin[at].to_f32() / (if a.normalized { 255.0 } else { 1.0 })
+                _ => bin[at].to_i8().to_f32() / (if a.normalized { 127.0 } else { 1.0 })
+            }
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// Whole numbers stay exact; `numbers` would round large ones.
+priv fn corners(f: File, bin: [u8], index: u64) -> Vec<u32> fails { Error } {
+    if (f.accessors.get_view(index) is .Some(a)) && a.componentType == 5125 {
+        let .Some(view_index) = a.bufferView else { return bad("This GLB is compressed. Export it again with compression off.")? }
+        let (start, length) = view_range(f, view_index, bin)?
+        if a.count > length || a.byteOffset + a.count * 4 > length { return bad("The GLB file points outside its data.")? }
+        let out: Vec<u32> = Vec.with_capacity(a.count)
+        for i in 0..a.count { out.push(word(bin, start + a.byteOffset + i * 4)?.to_u32()) }
+        return out
+    }
+    [x.to_u32() for x in numbers(f, bin, index, 1)?]
+}
+
+priv fn read_mesh(f: File, bin: [u8], p: Primitive) -> pocketlux.shapes.Mesh fails { Error } {
+    let .Some(at) = p.attributes.POSITION else { return bad("A mesh has no points.")? }
+    let points = numbers(f, bin, at, 3)?
+    let n = points.len() / 3
+    let indices: Vec<u32> = match p.indices {
+        .Some(i) => corners(f, bin, i)?
+        .None => [i.to_u32() for i in 0..n]
+    }
+    for i in indices { if i.to_u64() >= n { return bad("A mesh uses a point it does not have.")? } }
+    if indices.len() % 3 != 0 { return bad("A mesh has an unfinished triangle.")? }
+    let normals: Vec<f32> = match p.attributes.NORMAL { .Some(i) => numbers(f, bin, i, 3)?, .None => smooth(points, indices) }
+    let uvs: Vec<f32> = match p.attributes.TEXCOORD_0 { .Some(i) => numbers(f, bin, i, 2)?, .None => [] }
+    if normals.len() != n * 3 || (uvs.len() != 0 && uvs.len() != n * 2) { return bad("A mesh has lists of different lengths.")? }
+    let vertices: Vec<f32> = Vec.with_capacity(n * 8)
+    for i in 0..n {
+        for c in 0..3u64 { vertices.push(points[i * 3 + c]) }
+        for c in 0..3u64 { vertices.push(normals[i * 3 + c]) }
+        for c in 0..2u64 { vertices.push(if uvs.len() == 0 { 0.0 } else { uvs[i * 2 + c] }) }
+    }
+    pocketlux.shapes.Mesh { vertices, indices }
+}
+
+priv fn point(list: Vec<f32>, i: u64) -> math.Vec3 { math.Vec3.new(list[i * 3], list[i * 3 + 1], list[i * 3 + 2]) }
+
+/// Normals for meshes that come without them.
+priv fn smooth(points: Vec<f32>, indices: Vec<u32>) -> Vec<f32> {
+    let sum: Vec<math.Vec3> = [math.Vec3.ZERO for _ in 0..points.len() / 3]
+    for t in 0..indices.len() / 3 {
+        let (a, b, c) = (indices[t * 3].to_u64(), indices[t * 3 + 1].to_u64(), indices[t * 3 + 2].to_u64())
+        let n = point(points, b).sub(point(points, a)).cross(point(points, c).sub(point(points, a)))
+        for i in [a, b, c] { sum[i] = sum[i].add(n) }
+    }
+    let out: Vec<f32> = []
+    for s in sum {
+        let n = s.try_normalize() ?? math.Vec3.new(0.0, 1.0, 0.0)
+        for x in [n.x, n.y, n.z] { out.push(x) }
+    }
+    out
+}
+
+priv fn vec3(list: Vec<f32>, or: math.Vec3) -> math.Vec3 { if list.len() == 3 { math.Vec3.new(list[0], list[1], list[2]) } else { or } }
+
+priv fn joint(n: Node, parent: Option<u64>) -> Joint {
+    if n.matrix.len() == 16 {
+        // Blender writes position, rotation and scale; other tools may write a matrix.
+        let m = n.matrix
+        let (x, y, z) = (math.Vec3.new(m[0], m[1], m[2]), math.Vec3.new(m[4], m[5], m[6]), math.Vec3.new(m[8], m[9], m[10]))
+        let size = math.Vec3.new(x.length(), y.length(), z.length())
+        if x.cross(y).dot(z) < 0.0 { size.x = -size.x }
+        let turn = from_axes(x.scale(1.0 / size.x), y.scale(1.0 / size.y), z.scale(1.0 / size.z))
+        return Joint { parent, at: math.Vec3.new(m[12], m[13], m[14]), turn, size }
+    }
+    let r = n.rotation
+    Joint {
+        parent
+        at: vec3(n.translation, math.Vec3.ZERO)
+        turn: if r.len() == 4 { math.Quat.from_xyzw(r[0], r[1], r[2], r[3]).normalize_or_identity() } else { math.Quat.IDENTITY }
+        size: vec3(n.scale, math.Vec3.splat(1.0))
+    }
+}
+
+priv fn from_axes(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    let q = if x.x + y.y + z.z > 0.0 {
+        math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + x.x + y.y + z.z)
+    } else if x.x > y.y && x.x > z.z {
+        math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z, y.z - z.y)
+    } else if y.y > z.z {
+        math.Quat.from_xyzw(x.y + y.x, 1.0 + y.y - x.x - z.z, y.z + z.y, z.x - x.z)
+    } else {
+        math.Quat.from_xyzw(z.x + x.z, y.z + z.y, 1.0 + z.z - x.x - y.y, x.y - y.x)
+    }
+    q.normalize_or_identity()
+}
+
+pub fn read(bytes: [u8]) -> Model fails { Error } {
+    if bytes.len() < 20 || word(bytes, 0)? != 0x46546C67 { return bad("This is not a GLB file. In Blender, export as \"glTF Binary (.glb)\".")? }
+    let json_len = word(bytes, 12)?
+    if json_len > bytes.len() - 20 || word(bytes, 16)? != 0x4E4F534A { return bad("The GLB file is damaged.")? }
+    let f: File = try { std.json.decode_bytes(bytes[20..20 + json_len])? } catch { e => return bad("The GLB file's description cannot be read (at byte ${e.at}).")? }
+    for x in f.extensionsRequired {
+        if x != "KHR_texture_transform" { return bad("This GLB needs \"$x\". Export it again with compression off.")? }
+    }
+    let data = 20 + json_len
+    let bin: [u8] = if data + 8 <= bytes.len() {
+        let n = word(bytes, data)?
+        if n > bytes.len() - data - 8 { return bad("The GLB file is cut short.")? }
+        bytes[data + 8..data + 8 + n]
+    } else { bytes[0..0] }
+
+    let out = Model { pieces: [], pictures: [], nodes: [], tracks: [], has_bones: f.skins.len() > 0 }
+    // File order is arbitrary, so walk the tree and renumber: parents first.
+    let renumbered: Vec<Option<u64>> = [.None for _ in f.nodes]
+    let todo: Vec<(u64, Option<u64>)> = []
+    match f.scenes.get_view(f.scene) {
+        .Some(s) => for n in s.nodes { todo.push((n, .None)) }
+        .None => for i in 0..f.nodes.len() { todo.push((i, .None)) }
+    }
+    let next: u64 = 0
+    while next < todo.len() {
+        let (index, parent) = todo[next]
+        next += 1
+        let .Some(n) = f.nodes.get_view(index) else { return bad("The GLB file points at a missing object.")? }
+        if renumbered[index] is .Some(_) { return bad("The GLB file uses an object twice.")? }
+        let id = out.nodes.len()
+        renumbered[index] = .Some(id)
+        out.nodes.push(joint(n, parent))
+        for c in n.children { todo.push((c, .Some(id))) }
+        if n.mesh is .Some(m) {
+            let .Some(entry) = f.meshes.get_view(m) else { return bad("The GLB file points at a missing mesh.")? }
+            for p in entry.primitives {
+                if p.mode != 4 { continue }
+                out.pieces.push(piece(f, bin, p, id)?)
+            }
+        }
+    }
+    for i in f.images {
+        let .Some(v) = i.bufferView else { return bad("A picture is stored outside the GLB file.")? }
+        let (start, length) = view_range(f, v, bin)?
+        out.pictures.push(try { image.decode(bin[start..start + length], image.Caps.default())? } catch { _ => return bad("A picture in the GLB file cannot be read.")? })
+    }
+    for clip in f.animations {
+        for c in clip.channels {
+            let .Some(node) = c.target.node else { continue }
+            let known: Option<u64> = if node < renumbered.len() { renumbered[node] } else { Option.None }
+            let .Some(id) = known else { continue }
+            let (path, width): (Path, u64) = match c.target.path { "translation" => (.Move, 3), "rotation" => (.Turn, 4), "scale" => (.Size, 3), _ => continue }
+            let .Some(s) = clip.samplers.get_view(c.sampler) else { return bad("An animation is damaged.")? }
+            let times = numbers(f, bin, s.input, 1)?
+            let values = numbers(f, bin, s.output, width)?
+            // Cubic keys store tangents around each value; the values alone are close enough at Blender's key rate.
+            if s.interpolation == "CUBICSPLINE" && values.len() == times.len() * width * 3 {
+                values = [values[(i / width * 3 + 1) * width + i % width] for i in 0..times.len() * width]
+            }
+            if times.len() == 0 || values.len() != times.len() * width { return bad("An animation is damaged.")? }
+            out.tracks.push(Track { node: id, path, hold: s.interpolation == "STEP", times, values })
+        }
+    }
+    out
+}
+
+priv fn piece(f: File, bin: [u8], p: Primitive, node: u64) -> Piece fails { Error } {
+    let (color, surface) = (math.Vec4.splat(0.8), math.Vec3.new(0.0, 0.5, 0.0))
+    color.w = 1.0
+    let picture: Option<u64> = .None
+    if p.material is .Some(i) {
+        let .Some(m) = f.materials.get_view(i) else { return bad("The GLB file points at a missing material.")? }
+        let pbr = m.pbrMetallicRoughness
+        let b = pbr.baseColorFactor
+        color = if b.len() == 4 { math.Vec4 { x: b[0], y: b[1], z: b[2], w: b[3] } } else { math.Vec4.splat(1.0) }
+        if m.alphaMode == "OPAQUE" { color.w = 1.0 }
+        surface = math.Vec3.new(pbr.metallicFactor, pbr.roughnessFactor, 0.0)
+        let glow = vec3(m.emissiveFactor, math.Vec3.ZERO)
+        if glow.length() > 0.0 {
+            // One emission number, so a glowing material takes the glow's colour.
+            color = glow.extend(color.w)
+            surface.z = 1.0
+        }
+        if (pbr.baseColorTexture is .Some(t)) && (f.textures.get_view(t.index) is .Some(entry)) { picture = entry.source }
+    }
+    if (picture is .Some(i)) && i >= f.images.len() { return bad("The GLB file points at a missing picture.")? }
+    Piece { mesh: read_mesh(f, bin, p)?, node, color, surface, picture }
+}
+
+// ------------------------------------------------------------------ animation
+
+/// Where every node is at `time`. The last pose holds after the clip ends.
+pub fn pose(m: Model, time: f32) -> Vec<math.Mat4> {
+    let nodes = m.nodes.clone()
+    for t in m.tracks {
+        let n = t.times.len()
+        let i: u64 = 0
+        while i + 1 < n && t.times[i + 1] <= time { i += 1 }
+        let j = if i + 1 < n { i + 1 } else { i }
+        let span = t.times[j] - t.times[i]
+        let f = if t.hold || span <= 0.0 { 0.0 } else { ((time - t.times[i]) / span).max(0.0).min(1.0) }
+        let v = t.values
+        match t.path {
+            .Turn => {
+                let a = math.Quat.from_xyzw(v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3])
+                let b = math.Quat.from_xyzw(v[j * 4], v[j * 4 + 1], v[j * 4 + 2], v[j * 4 + 3])
+                nodes[t.node].turn = a.slerp(b, f)
+            }
+            path => {
+                let a = math.Vec3.new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2])
+                let p = a.lerp(math.Vec3.new(v[j * 3], v[j * 3 + 1], v[j * 3 + 2]), f)
+                if path == Path.Move { nodes[t.node].at = p } else { nodes[t.node].size = p }
+            }
+        }
+    }
+    let out: Vec<math.Mat4> = []
+    for n in nodes {
+        let own = math.Mat4.from_scale_rotation_translation(n.size, n.turn, n.at)
+        out.push(match n.parent { .Some(p) => out[p].mul(own), .None => own })
+    }
+    out
+}
+
+/// Length of the animation in seconds.
+pub fn seconds(m: Model) -> f32 {
+    let end: f32 = 0.0
+    for t in m.tracks { end = end.max(t.times[t.times.len() - 1]) }
+    end
+}

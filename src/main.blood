@@ -1,0 +1,249 @@
+/// Renders 3D video on small laptops, for people and for AI agents.
+namespace pocketlux
+
+const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "pocketlux", about: "Renders 3D video on small laptops, for people and for AI agents.")
+enum Cli {
+    @cli.Command(help: "Render the scene to an MP4 video")
+    Render {
+        @cli.Command(positional: true, value_name: "SCENE", help: "Scene file (.json)") scene: str,
+        @cli.Command(short: "o", default: "", value_name: "FILE", help: "Video to write (default: the scene's name with .mp4)") out: str,
+        @cli.Command(default: "any", value_name: "CHIP", help: "any, integrated, dedicated or software") gpu: str,
+        @cli.Command(default: "auto", value_name: "NAME", help: "auto, or an FFmpeg H.264 encoder such as h264_qsv") encoder: str,
+        @cli.Command(default: "20", value_name: "N", help: "Lower is better and larger: 15 to 30") quality: u32,
+    },
+    @cli.Command(help: "Render one moment to a PNG picture")
+    Still {
+        @cli.Command(positional: true, value_name: "SCENE", help: "Scene file (.json)") scene: str,
+        @cli.Command(short: "o", default: "", value_name: "FILE", help: "Picture to write (default: the scene's name with .png)") out: str,
+        @cli.Command(default: "0", value_name: "SECONDS", help: "Moment to show") at: str,
+        @cli.Command(default: "any", value_name: "CHIP", help: "any, integrated, dedicated or software") gpu: str,
+    },
+    @cli.Command(help: "List every problem in a scene without rendering it")
+    Check { @cli.Command(positional: true, value_name: "SCENE", help: "Scene file (.json)") scene: str },
+    @cli.Command(help: "Show the graphics chip that would be used")
+    Gpu { @cli.Command(default: "any", value_name: "CHIP", help: "any, integrated, dedicated or software") gpu: str },
+}
+
+struct Stop { message: str }
+
+fn stop<T>(message: str) -> T fails { Stop } { fail Stop { message: message.clone() } }
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn want(name: str) -> pocketlux.gpu.Want fails { Stop } {
+    match name {
+        "any" => .Any
+        "integrated" => .Integrated
+        "dedicated" | "discrete" => .Discrete
+        "software" => .Software
+        _ => stop("--gpu must be any, integrated, dedicated or software.")?
+    }
+}
+
+fn load(path: str) -> pocketlux.scene.Scene needs { std.sys.Fs } fails { Stop } {
+    let text = try { std.sys.Fs.read(path)? } catch { e => return stop("Cannot read $path: ${e.kind}")? }
+    let scene: pocketlux.scene.Scene = try { std.json.decode_bytes(text)? } catch {
+        e => {
+            let line: u64 = 1
+            for i in 0..e.at { if i < text.len() && text[i] == '\n' { line += 1 } }
+            let field = match e.field { .Some(f) => " in \"$f\"", .None => "" }
+            return stop("$path, line $line$field: expected ${e.expected}.")?
+        }
+    }
+    let bad = pocketlux.scene.problems(scene)
+    if bad.len() > 0 {
+        let all = "$path has ${bad.len()} problem(s):"
+        for b in bad { all.push("\n  - $b") }
+        return stop(all)?
+    }
+    scene
+}
+
+fn beside(scene: str, file: str) -> str { std.path.join(std.path.parent(scene) ?? ".", file) }
+
+/// Loads meshes, models and pictures onto the graphics chip.
+fn upload(path: str, scene: pocketlux.scene.Scene) -> Vec<pocketlux.stage.Item> needs { std.sys.Fs, std.sys.Stdio, pocketlux.gpu.Native } fails { Stop, pocketlux.gpu.Error } {
+    let textures: Map<str, u32> = Map.new()
+    let shapes: Map<str, u32> = Map.new()
+    for m in scene.materials {
+        if m.texture == "" || textures.get_view(m.texture) is .Some(_) { continue }
+        let file = beside(path, m.texture)
+        let bytes = try { std.sys.Fs.read(file)? } catch { e => return stop("Cannot read the picture $file: ${e.kind}")? }
+        let picture = try { image.decode(bytes, image.Caps.default())? } catch { _ => return stop("$file is not a picture Pocketlux can read. Use PNG or JPEG.")? }
+        textures.insert(m.texture.clone(), pocketlux.gpu.texture(picture.w, picture.h, picture.pixels)?)
+    }
+    let items: Vec<pocketlux.stage.Item> = []
+    for o in scene.objects {
+        let given: Option<u64> = .None
+        for i in 0..scene.materials.len() { if scene.materials[i].name == o.material { given = .Some(i) } }
+        let (color, surface, texture) = (math.Vec4 { x: 0.8, y: 0.8, z: 0.8, w: 1.0 }, math.Vec3.new(0.0, 0.5, 0.0), 0u32)
+        if given is .Some(i) {
+            let m = scene.materials.get_view(i) ?? continue
+            color = m.color.vec().extend(m.opacity)
+            surface = math.Vec3.new(m.metallic, m.roughness, m.emission)
+            texture = if m.texture == "" { 0 } else { textures.get_cloned(m.texture) ?? 0 }
+        }
+        if o.shape != "" {
+            let mesh = match shapes.get_cloned(o.shape) {
+                .Some(id) => id
+                .None => {
+                    let made = pocketlux.shapes.make(o.shape)
+                    let id = pocketlux.gpu.mesh(made.vertices, made.indices)?
+                    shapes.insert(o.shape.clone(), id)
+                    id
+                }
+            }
+            let half = math.Vec3.splat(0.5)
+            items.push(pocketlux.stage.Item {
+                parts: [pocketlux.stage.Part { mesh, texture, color, surface, place: math.Mat4.IDENTITY, node: 0, low: half.neg(), high: half }]
+                model: .None
+            })
+            continue
+        }
+        let file = beside(path, o.model)
+        let bytes = try { std.sys.Fs.read(file)? } catch { e => return stop("Cannot read the model $file: ${e.kind}")? }
+        let model = try { pocketlux.glb.read(bytes)? } catch { e => return stop("$file: ${e.message}")? }
+        if model.has_bones { say("Note: $file has a character with bones. Pocketlux cannot bend it yet, so it stays in its rest pose.") }
+        let pictures: Vec<u32> = []
+        for p in model.pictures { pictures.push(pocketlux.gpu.texture(p.w, p.h, p.pixels)?) }
+        let parts: Vec<pocketlux.stage.Part> = []
+        for p in model.pieces {
+            let (low, high) = bounds(p.mesh)
+            let own = given is .None
+            parts.push(pocketlux.stage.Part {
+                mesh: pocketlux.gpu.mesh(p.mesh.vertices, p.mesh.indices)?
+                texture: if !own { texture } else { match p.picture { .Some(i) => pictures[i], .None => 0 } }
+                color: if own { p.color } else { color }
+                surface: if own { p.surface } else { surface }
+                place: math.Mat4.IDENTITY
+                node: p.node
+                low, high
+            })
+        }
+        // The chip has its own copy now.
+        model.pieces = []
+        model.pictures = []
+        items.push(pocketlux.stage.Item { parts, model: .Some(model) })
+    }
+    items
+}
+
+fn bounds(m: pocketlux.shapes.Mesh) -> (math.Vec3, math.Vec3) {
+    let (low, high) = (math.Vec3.splat(1.0e30), math.Vec3.splat(-1.0e30))
+    for i in 0..m.vertices.len() / 8 {
+        let p = math.Vec3.new(m.vertices[i * 8], m.vertices[i * 8 + 1], m.vertices[i * 8 + 2])
+        low = low.min(p)
+        high = high.max(p)
+    }
+    (low, high)
+}
+
+/// The first encoder that really works here. Hardware ones leave the processor free.
+fn pick_encoder(asked: str) -> str needs { pocketlux.gpu.Native } fails { Stop } {
+    if pocketlux.gpu.run(["ffmpeg", "-version"]) != 0 {
+        return stop("FFmpeg was not found. Install it (on Windows: winget install Gyan.FFmpeg) and open a new terminal.")?
+    }
+    let names: Vec<str> = if asked == "auto" { ["h264_qsv", "h264_nvenc", "h264_amf", "libx264", "h264_mf"] } else { [asked.clone()] }
+    for name in names {
+        if pocketlux.gpu.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1", "-pix_fmt", "nv12", "-c:v", name.clone(), "-f", "null", "-"]) == 0 { return name.clone() }
+    }
+    stop("FFmpeg has no working H.264 encoder called \"$asked\" on this PC.")?
+}
+
+fn encoder_args(scene: pocketlux.scene.Scene, encoder: str, quality: u32, out: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", "${scene.width}x${scene.height}", "-r", "${scene.fps}",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-i", "-", "-c:v", encoder.clone(),
+    ]
+    let more: Vec<str> = match encoder {
+        "libx264" => ["-preset", "veryfast", "-crf", "$quality", "-pix_fmt", "yuv420p"]
+        "h264_qsv" => ["-preset", "veryfast", "-global_quality", "$quality"]
+        "h264_nvenc" => ["-rc", "vbr", "-cq", "$quality"]
+        "h264_amf" => ["-rc", "cqp", "-qp_i", "$quality", "-qp_p", "$quality"]
+        _ => ["-b:v", "12M"]
+    }
+    for m in more { args.push(m.clone()) }
+    for a in ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart", out.clone()] { args.push(a.clone()) }
+    args
+}
+
+fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1.0e9 }
+
+fn tenths(x: f64) -> str { "${(x * 10.0 + 0.5).to_u64() / 10}.${(x * 10.0 + 0.5).to_u64() % 10}" }
+
+fn render(path: str, out: str, chip: str, encoder: str, quality: u32) needs { std.sys.Fs, std.sys.Stdio, pocketlux.gpu.Native } fails { Stop, pocketlux.gpu.Error } {
+    let scene = load(path)?
+    let encoder = pick_encoder(encoder)?
+    pocketlux.gpu.open(scene.width, scene.height, want(chip)?, true)?
+    let items = upload(path, scene)?
+    let frames = (scene.seconds * scene.fps.to_f32() + 0.5).to_u64()
+    if frames == 0 { return stop("The scene is shorter than one frame.")? }
+    say("${pocketlux.gpu.chip()}, encoder $encoder, $frames frames at ${scene.width} x ${scene.height}")
+    pocketlux.gpu.encoder_open(encoder_args(scene, encoder, quality, out))?
+    let start = std.perf.now_ns()
+    let told = start
+    let f = pocketlux.stage.Frame.new()
+    for i in 0..frames {
+        pocketlux.stage.compose(scene, mut items, i.to_f32() / scene.fps.to_f32(), mut f)
+        // Draw ahead while FFmpeg works on the frame before.
+        if pocketlux.gpu.waiting() == pocketlux.gpu.slots() { pocketlux.gpu.take_to_encoder()? }
+        pocketlux.gpu.frame(f.globals, f.instances, f.draws)?
+        if seconds_since(told) > 2.0 {
+            told = std.perf.now_ns()
+            let speed = (i + 1).to_f64() / seconds_since(start)
+            say("${(i + 1) * 100 / frames}%, ${tenths(speed)} frames per second, ${tenths((frames - i - 1).to_f64() / speed)} s left")
+        }
+    }
+    while pocketlux.gpu.waiting() > 0 { pocketlux.gpu.take_to_encoder()? }
+    pocketlux.gpu.encoder_close()?
+    let took = seconds_since(start)
+    say("Saved $out in ${tenths(took)} s, ${tenths(frames.to_f64() / took)} frames per second")
+    pocketlux.gpu.close()
+}
+
+fn still(path: str, out: str, at: str, chip: str) needs { std.sys.Fs, std.sys.Stdio, pocketlux.gpu.Native } fails { Stop, pocketlux.gpu.Error } {
+    let scene = load(path)?
+    let time = try { std.num.parse_f64(at)? } catch { _ => return stop("--at must be a number of seconds.")? }
+    pocketlux.gpu.open(scene.width, scene.height, want(chip)?, false)?
+    let items = upload(path, scene)?
+    let f = pocketlux.stage.Frame.new()
+    pocketlux.stage.compose(scene, mut items, time.to_f32(), mut f)
+    pocketlux.gpu.frame(f.globals, f.instances, f.draws)?
+    let pixels: Vec<u8> = Vec.filled(scene.width.to_u64() * scene.height.to_u64() * 4, 255)
+    pocketlux.gpu.take(mut pixels)?
+    let png = try { image.png_encode(image.Image { w: scene.width, h: scene.height, pixels })? } catch { _ => return stop("Could not make the PNG.")? }
+    try { std.sys.Fs.write(out, png)? } catch { e => return stop("Cannot write $out: ${e.kind}")? }
+    say("Saved $out (${pocketlux.gpu.chip()})")
+    pocketlux.gpu.close()
+}
+
+fn named(out: str, scene: str, ext: str) -> str {
+    if out != "" { out.clone() } else { std.path.with_extension(scene, ext) ?? "$scene.$ext" }
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, pocketlux.gpu.Native } {
+    try {
+        match cli.parse_versioned<Cli>("pocketlux", VERSION, args)? {
+            .Render { scene, out, gpu, encoder, quality } => render(scene, named(out, scene, "mp4"), gpu, encoder, quality)?
+            .Still { scene, out, at, gpu } => still(scene, named(out, scene, "png"), at, gpu)?
+            .Check(scene) => { let _ = load(scene)?; say("$scene is ready to render.") }
+            .Gpu(gpu) => {
+                pocketlux.gpu.open(64, 64, want(gpu)?, false)?
+                say(pocketlux.gpu.chip())
+                pocketlux.gpu.close()
+            }
+        }
+        0
+    } catch {
+        cli.Usage { message, code, .. } => { say(message); code }
+        Stop { message } => { say(message); 1 }
+        pocketlux.gpu.Error { message } => { say(message); 1 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { pocketlux.gpu.Native } { run(std.os.args()) }
+}

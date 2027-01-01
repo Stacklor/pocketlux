@@ -1,0 +1,93 @@
+/// The graphics chip and the video encoder, behind safe calls.
+namespace pocketlux.gpu
+
+extern service Native {
+    fn open(width: u32, height: u32, want: u32, video: u32, shader: [u8]) -> i32 = "plx_open"
+    fn mesh(vertices: [f32], indices: [u32]) -> i64 = "plx_mesh"
+    fn texture(w: u32, h: u32, rgba: [u8]) -> i64 = "plx_texture"
+    fn frame(globals: [f32], instances: [f32], draws: [u32]) -> i32 = "plx_frame"
+    fn waiting() -> u32 = "plx_waiting"
+    fn slots() -> u32 = "plx_slots"
+    fn take(mut out: [u8]) -> i32 = "plx_take"
+    fn take_to_encoder() -> i32 = "plx_take_to_encoder"
+    fn error(mut out: [u8]) -> u32 = "plx_error"
+    fn info(mut out: [u8]) -> u32 = "plx_gpu_info"
+    fn close() = "plx_close"
+    fn run(args: [u8]) -> i32 = "plx_run"
+    fn encoder_open(args: [u8]) -> i32 = "plx_encoder_open"
+    fn encoder_close() -> i32 = "plx_encoder_close"
+}
+
+@derive(Show, Eq)
+pub struct Error { message: str }
+
+/// Which chip to use.
+@derive(Copy, Eq, Show)
+pub enum Want { Any, Integrated, Discrete, Software }
+
+priv fn last_error() -> Error needs { Native } {
+    let text: [u8; 2048] = [0; 2048]
+    let n = Native.error(mut text).to_u64()
+    Error { message: if n == 0 { "The graphics chip reported an unknown problem." } else { std.text.from_utf8_lossy(text[0..n]) } }
+}
+
+pub fn open(width: u32, height: u32, want: Want, video: bool) needs { Native } fails { Error } {
+    let code: u32 = match want { .Any => 0, .Integrated => 1, .Discrete => 2, .Software => 3 }
+    if Native.open(width, height, code, if video { 1 } else { 0 }, std.bytes.of_str(pocketlux.shaders.SOURCE)) != 0 { fail last_error() }
+}
+
+pub fn chip() -> str needs { Native } {
+    let text: [u8; 512] = [0; 512]
+    let n = Native.info(mut text).to_u64()
+    std.text.from_utf8_lossy(text[0..n])
+}
+
+pub fn mesh(vertices: [f32], indices: [u32]) -> u32 needs { Native } fails { Error } {
+    let id = Native.mesh(vertices, indices)
+    if id < 0 { fail last_error() }
+    id.to_u32()
+}
+
+pub fn texture(w: u32, h: u32, rgba: [u8]) -> u32 needs { Native } fails { Error } {
+    let id = Native.texture(w, h, rgba)
+    if id < 0 { fail last_error() }
+    id.to_u32()
+}
+
+/// Queues one frame. At most `slots()` can wait at a time.
+pub fn frame(globals: [f32], instances: [f32], draws: [u32]) needs { Native } fails { Error } {
+    if Native.frame(globals, instances, draws) != 0 { fail last_error() }
+}
+
+pub fn waiting() -> u32 needs { Native } { Native.waiting() }
+pub fn slots() -> u32 needs { Native } { Native.slots() }
+
+pub fn take(mut out: [u8]) needs { Native } fails { Error } {
+    if Native.take(mut out) != 0 { fail last_error() }
+}
+
+pub fn take_to_encoder() needs { Native } fails { Error } {
+    if Native.take_to_encoder() != 0 { fail last_error() }
+}
+
+pub fn close() needs { Native } { Native.close() }
+
+priv fn pack(args: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in args {
+        for b in std.bytes.of_str(a) { out.push(b) }
+        out.push(0)
+    }
+    out
+}
+
+/// Runs a program to the end and returns its exit code, or a negative number if it could not start.
+pub fn run(args: [str]) -> i32 needs { Native } { Native.run(pack(args)) }
+
+pub fn encoder_open(args: [str]) needs { Native } fails { Error } {
+    if Native.encoder_open(pack(args)) != 0 { fail Error { message: "Could not start FFmpeg." } }
+}
+
+pub fn encoder_close() needs { Native } fails { Error } {
+    if Native.encoder_close() != 0 { fail Error { message: "FFmpeg could not finish the video. Its message is above." } }
+}

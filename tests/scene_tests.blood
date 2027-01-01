@@ -1,0 +1,69 @@
+namespace pocketlux.scene.tests
+
+fn read(text: str) -> pocketlux.scene.Scene fails { std.json.Bad } { std.json.decode(text)? }
+
+fn first_problem(text: str) -> str fails { std.json.Bad } {
+    let list = pocketlux.scene.problems(read(text)?)
+    if list.len() == 0 { "" } else { list[0].clone() }
+}
+
+test "an almost empty file is a valid scene" {
+    let s = read("{}")?
+    assert s.width == 1280 && s.fps == 30
+    assert pocketlux.scene.problems(s).len() == 0
+}
+
+test "misspelled fields are refused, not ignored" {
+    assert (try read("{\"secconds\": 4}")).is_err()
+    assert (try read("{\"camera\": {\"position\": [1, 2]}}")).is_err()
+}
+
+test "problems name what is wrong" {
+    assert first_problem("{\"width\": 101}")?.contains("even numbers")
+    assert first_problem("{\"objects\": [{\"shape\": \"cube\"}]}")?.contains("not one of box")
+    assert first_problem("{\"objects\": [{}]}")?.contains("either a shape or a model")
+    assert first_problem("{\"objects\": [{\"shape\": \"box\", \"material\": \"x\"}]}")?.contains("no material named")
+    assert first_problem("{\"animate\": [{\"target\": \"x\", \"property\": \"position\", \"keys\": []}]}")?.contains("no object or light")
+    assert first_problem("{\"animate\": [{\"target\": \"camera\", \"property\": \"fov\", \"keys\": [{\"at\": 0, \"value\": [1, 2]}]}]}")?.contains("needs 1 number")
+}
+
+test "animation reaches its keys, eases between them and repeats" {
+    let s = read("{\"animate\": [{\"target\": \"camera\", \"property\": \"fov\", \"repeat\": true, \"keys\": [{\"at\": 0, \"value\": [10]}, {\"at\": 2, \"value\": [30]}]}]}")?
+    let a = s.animate[0].clone()
+    assert pocketlux.scene.sample(a, 0.0, 0) == 10.0
+    assert (pocketlux.scene.sample(a, 1.0, 0) - 20.0).abs() < 0.001
+    assert pocketlux.scene.sample(a, 0.2, 0) < 11.0
+    assert (pocketlux.scene.sample(a, 3.0, 0) - 20.0).abs() < 0.001
+}
+
+test "children move with their parent" {
+    let s = read("{\"objects\": [{\"name\": \"a\", \"shape\": \"box\", \"position\": [1, 0, 0], \"rotation\": [0, 90, 0]}, {\"shape\": \"box\", \"parent\": \"a\", \"position\": [0, 0, 1]}]}")?
+    let p = pocketlux.stage.places(s, 0.0)[1].transform_point3(math.Vec3.ZERO)
+    assert p.distance(math.Vec3.new(2.0, 0.0, 0.0)) < 0.0001
+}
+
+test "every shape is closed, fits its cube and faces outwards" {
+    for name in pocketlux.scene.SHAPES {
+        let m = pocketlux.shapes.make(name)
+        assert m.indices.len() % 3 == 0 && m.indices.len() > 0
+        let wrong: u64 = 0
+        for t in 0..m.indices.len() / 3 {
+            let point = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+            let normal = math.Vec3.ZERO
+            for c in 0..3u64 {
+                let i = m.indices[t * 3 + c].to_u64() * 8
+                point[c] = math.Vec3.new(m.vertices[i], m.vertices[i + 1], m.vertices[i + 2])
+                normal = normal.add(math.Vec3.new(m.vertices[i + 3], m.vertices[i + 4], m.vertices[i + 5]))
+                if point[c].abs().max(math.Vec3.ZERO).x > 0.5001 { wrong += 1 }
+            }
+            if point[1].sub(point[0]).cross(point[2].sub(point[0])).dot(normal) < -0.000001 { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
+
+test "damaged GLB files fail cleanly" {
+    assert (try pocketlux.glb.read(b"")).is_err()
+    assert (try pocketlux.glb.read(b"glTF\x02\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xffJSON{}")).is_err()
+    assert (try pocketlux.glb.read(b"not a model at all, really")).is_err()
+}

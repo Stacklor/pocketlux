@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD: 0.0.30
+  BLOOD_TOOLCHAIN: local
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood and a software graphics driver
+        run: |
+          curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/blood.tgz" | sha256sum -c -
+          mkdir /tmp/blood && tar xzf /tmp/blood.tgz -C /tmp/blood && echo /tmp/blood >> "$GITHUB_PATH"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18 mesa-vulkan-drivers ffmpeg unzip
+      - run: scripts/setup.sh
+      - run: blood check && blood test
+      - run: blood build pocketlux.main -o pocketlux
+      - run: ./pocketlux render examples/hello.json -o hello.mp4 && ./pocketlux still examples/hello.json --at 1.9 -o hello.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pictures
+          path: hello.*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD/blood-$env:BLOOD-windows-x86_64.zip" -OutFile blood.zip
+          if ((Get-FileHash blood.zip -Algorithm SHA256).Hash -ne 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec') { throw 'Blood does not match its checksum.' }
+          Expand-Archive blood.zip "$env:RUNNER_TEMP\blood"
+          Remove-Item blood.zip
+          $bin = Split-Path (Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1).FullName
+          $bin | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - run: ./scripts/setup.ps1
+        shell: pwsh
+      - name: Build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          blood build pocketlux.main -o dist/pocketlux.exe
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item vendor/bin/wgpu_native.dll, LICENSE, THIRD-PARTY.md, README.md, AGENTS.md dist
+          Copy-Item examples dist -Recurse
+      - name: Draw a picture with Windows' software graphics
+        shell: pwsh
+        run: dist/pocketlux.exe still examples/hello.json --at 1.9 -o hello.png --gpu software
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocketlux-windows
+          path: dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pictures-windows
+          path: hello.png

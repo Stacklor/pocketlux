@@ -1,0 +1,5 @@
+/vendor/
+/pocketlux
+*.exe
+/dist/
+.blood*/

@@ -1,0 +1,228 @@
+/// The scene file: plain JSON that a person or an agent can write by hand.
+namespace pocketlux.scene
+
+/// Three numbers, written in JSON as [x, y, z].
+@derive(Copy, Eq, Show)
+pub struct V3 { x: f32, y: f32, z: f32 }
+
+pub fn V3.vec(v: V3) -> math.Vec3 { math.Vec3.new(v.x, v.y, v.z) }
+
+impl std.Json for V3 {
+    fn to_json(v: Self, mut out: [u8], mut at: u64) {
+        let list: Vec<f32> = [v.x, v.y, v.z]
+        std.Json.to_json(list, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> V3 fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> V3 fails { std.json.Bad } {
+        let start = at
+        let list: Vec<f32> = std.Json.from_json_at(bytes, mut at, depth)?
+        if list.len() != 3 {
+            fail std.json.Bad { at: start, expected: "exactly 3 numbers, like [1, 2, 3]", found: std.json.Token.OpenList }
+        }
+        V3 { x: list[0], y: list[1], z: list[2] }
+    }
+    fn absent() -> V3 fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "3 numbers", found: std.json.Token.Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Scene {
+    width: u32 = 1280
+    height: u32 = 720
+    fps: u32 = 30
+    seconds: f32 = 1.0
+    exposure: f32 = 1.0
+    /// Haze per metre. 0.01 softens the far distance.
+    fog: f32 = 0.0
+    camera: Camera = Camera {}
+    sun: Sun = Sun {}
+    sky: Sky = Sky {}
+    materials: Vec<Material> = []
+    objects: Vec<Object> = []
+    lights: Vec<Light> = []
+    animate: Vec<Animation> = []
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct Camera {
+    position: V3 = V3 { x: 4.0, y: 3.0, z: 6.0 }
+    target: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Vertical field of view in degrees.
+    fov: f32 = 40.0
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct Sun {
+    /// The way to the sun.
+    direction: V3 = V3 { x: 0.5, y: 0.8, z: 0.4 }
+    color: V3 = V3 { x: 1.0, y: 0.95, z: 0.86 }
+    /// 1 is a clear day.
+    strength: f32 = 1.0
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct Sky {
+    top: V3 = V3 { x: 0.07, y: 0.17, z: 0.42 }
+    horizon: V3 = V3 { x: 0.4, y: 0.52, z: 0.68 }
+    ground: V3 = V3 { x: 0.12, y: 0.11, z: 0.1 }
+    strength: f32 = 1.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Material {
+    name: str
+    color: V3 = V3 { x: 0.8, y: 0.8, z: 0.8 }
+    metallic: f32 = 0.0
+    roughness: f32 = 0.5
+    /// Light the surface gives off, as a multiple of its colour.
+    emission: f32 = 0.0
+    opacity: f32 = 1.0
+    /// A PNG or JPEG next to the scene file.
+    texture: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Object {
+    name: str = ""
+    /// box, sphere, plane, cylinder, cone or torus. Each fits a 1 metre cube.
+    shape: str = ""
+    /// Or a GLB file next to the scene file.
+    model: str = ""
+    material: str = ""
+    position: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Degrees around x, then y, then z.
+    rotation: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    scale: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Move with this object.
+    parent: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Light {
+    name: str = ""
+    position: V3 = V3 { x: 0.0, y: 2.0, z: 0.0 }
+    color: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    strength: f32 = 10.0
+    /// How far the light reaches, in metres.
+    reach: f32 = 15.0
+}
+
+/// Changes one property over time.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Animation {
+    /// An object, a light, or "camera".
+    target: str
+    property: str
+    keys: Vec<Key>
+    repeat: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Key {
+    at: f32
+    value: Vec<f32>
+    /// How it moves towards the next key: smooth, linear, in, out or hold.
+    ease: str = "smooth"
+}
+
+pub const SHAPES: [str; 6] = ["box", "sphere", "plane", "cylinder", "cone", "torus"]
+const EASES: [str; 5] = ["smooth", "linear", "in", "out", "hold"]
+const MAX_SIDE: u32 = 8192
+pub const MAX_LIGHTS: u64 = 16
+
+priv fn has(list: [str], item: str) -> bool {
+    for x in list { if x == item { return true } }
+    false
+}
+
+/// How many numbers a property takes, or 0 if the target has no such property.
+fn width_of(target: str, is_light: bool, property: str) -> u64 {
+    if target == "camera" {
+        return match property { "position" | "target" => 3, "fov" => 1, _ => 0 }
+    }
+    if is_light {
+        return match property { "position" | "color" => 3, "strength" => 1, _ => 0 }
+    }
+    match property { "position" | "rotation" | "scale" => 3, _ => 0 }
+}
+
+/// Every problem in the scene, in words that say how to fix it.
+pub fn problems(s: Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    let (w, h) = (s.width, s.height)
+    if w < 16 || h < 16 || w > MAX_SIDE || h > MAX_SIDE || w % 2 != 0 || h % 2 != 0 {
+        out.push("width and height: ${w} x ${h} must be even numbers from 16 to 8192")
+    }
+    if s.fps == 0 || s.fps > 240 { out.push("fps: must be from 1 to 240") }
+    if !(s.seconds > 0.0 && s.seconds <= 36000.0) { out.push("seconds: must be above 0") }
+    let materials: Vec<str> = [m.name.clone() for m in s.materials]
+    let objects: Vec<str> = []
+    let lights: Vec<str> = [l.name.clone() for l in s.lights]
+    for i in 0..s.objects.len() {
+        let o = s.objects.get_view(i) ?? continue
+        let at = if o.name == "" { "objects[$i]" } else { "object \"${o.name}\"" }
+        if (o.shape == "") == (o.model == "") { out.push("$at: give either a shape or a model") }
+        if o.shape != "" && !has(SHAPES, o.shape) { out.push("$at: shape \"${o.shape}\" is not one of box, sphere, plane, cylinder, cone, torus") }
+        if o.material != "" && !has(materials, o.material) { out.push("$at: there is no material named \"${o.material}\"") }
+        if o.parent != "" && !has(objects, o.parent) { out.push("$at: parent \"${o.parent}\" must be an object listed before it") }
+        if o.name != "" && has(objects, o.name) { out.push("$at: this name is used twice") }
+        if o.name == "camera" { out.push("$at: \"camera\" is reserved") }
+        objects.push(o.name.clone())
+    }
+    if s.lights.len() > MAX_LIGHTS { out.push("lights: at most 16 are supported") }
+    for a in s.animate {
+        let at = "animation of \"${a.target}\" ${a.property}"
+        let is_light = a.target != "" && has(lights, a.target)
+        if a.target != "camera" && !is_light && (a.target == "" || !has(objects, a.target)) {
+            out.push("$at: there is no object or light with that name")
+            continue
+        }
+        let n = width_of(a.target, is_light, a.property)
+        if n == 0 { out.push("$at: this cannot be animated"); continue }
+        if a.keys.len() == 0 { out.push("$at: needs at least one key") }
+        let last: f32 = -1.0
+        for k in a.keys {
+            if k.value.len() != n { out.push("$at: the value at ${k.at} s needs $n number(s)") }
+            if !(k.at > last) { out.push("$at: keys must be in time order, starting at 0 or later") }
+            if !has(EASES, k.ease) { out.push("$at: ease \"${k.ease}\" is not one of smooth, linear, in, out, hold") }
+            last = k.at
+        }
+    }
+    out
+}
+
+fn eased(kind: str, t: f32) -> f32 {
+    match kind {
+        "linear" => t
+        "in" => t * t * t
+        "out" => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+        "hold" => 0.0
+        _ => t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    }
+}
+
+/// One number of an animation at a moment in time.
+pub fn sample(a: Animation, time: f32, part: u64) -> f32 {
+    let n = a.keys.len()
+    let last = a.keys[n - 1].at
+    let t = if a.repeat && last > 0.0 { time - (time / last).floor() * last } else { time }
+    if t <= a.keys[0].at { return a.keys[0].value[part] }
+    for i in 1..n {
+        let (from, to) = (a.keys.get_view(i - 1) ?? break, a.keys.get_view(i) ?? break)
+        if t < to.at {
+            let f = eased(from.ease, (t - from.at) / (to.at - from.at))
+            return from.value[part] + (to.value[part] - from.value[part]) * f
+        }
+    }
+    a.keys[n - 1].value[part]
+}

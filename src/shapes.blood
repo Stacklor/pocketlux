@@ -1,0 +1,126 @@
+/// Built-in shapes. Each one fits a cube of 1 metre around the origin.
+namespace pocketlux.shapes
+
+/// Triangles: 8 numbers per corner (position, normal, uv).
+pub struct Mesh {
+    vertices: Vec<f32>
+    indices: Vec<u32>
+}
+
+const TAU: f32 = 6.2831855
+
+priv fn Mesh.corner(mut m: Mesh, p: math.Vec3, n: math.Vec3, u: f32, v: f32) {
+    for x in [p.x, p.y, p.z, n.x, n.y, n.z, u, v] { m.vertices.push(x) }
+}
+
+priv fn Mesh.count(m: Mesh) -> u32 { (m.vertices.len() / 8).to_u32() }
+
+/// Joins a grid of (columns + 1) x (rows + 1) corners that starts at `first`.
+priv fn Mesh.grid(mut m: Mesh, first: u32, columns: u32, rows: u32) {
+    for r in 0..rows {
+        for c in 0..columns {
+            let a = first + r * (columns + 1) + c
+            let b = a + columns + 1
+            for i in [a, b, a + 1, a + 1, b, b + 1] { m.indices.push(i) }
+        }
+    }
+}
+
+pub fn make(name: str) -> Mesh {
+    let m = Mesh { vertices: [], indices: [] }
+    match name {
+        "box" => {
+            let x = math.Vec3.new(1.0, 0.0, 0.0)
+            let y = math.Vec3.new(0.0, 1.0, 0.0)
+            let z = math.Vec3.new(0.0, 0.0, 1.0)
+            m.face(x, y, z); m.face(x.neg(), y, z.neg())
+            m.face(y, z, x); m.face(y.neg(), z, x.neg())
+            m.face(z, x, y); m.face(z.neg(), x, y.neg())
+        }
+        "plane" => m.disc_or_square()
+        "cylinder" => { m.side(0.5, 0.5); m.cap(0.5, 1.0); m.cap(-0.5, -1.0) }
+        "cone" => { m.side(0.5, 0.0); m.cap(-0.5, -1.0) }
+        "torus" => m.torus()
+        _ => m.sphere()
+    }
+    m
+}
+
+/// One side of a box facing `n`. `across` and `n x across` span it.
+priv fn Mesh.face(mut m: Mesh, n: math.Vec3, across: math.Vec3, up: math.Vec3) {
+    let first = m.count()
+    for r in 0..2u32 {
+        for c in 0..2u32 {
+            let (s, t) = (c.to_f32() - 0.5, 0.5 - r.to_f32())
+            m.corner(n.scale(0.5).add(across.scale(s)).add(up.scale(t)), n, c.to_f32(), r.to_f32())
+        }
+    }
+    m.grid(first, 1, 1)
+}
+
+priv fn Mesh.disc_or_square(mut m: Mesh) {
+    let up = math.Vec3.new(0.0, 1.0, 0.0)
+    for r in 0..2u32 {
+        for c in 0..2u32 { m.corner(math.Vec3.new(c.to_f32() - 0.5, 0.0, r.to_f32() - 0.5), up, c.to_f32(), r.to_f32()) }
+    }
+    m.grid(0, 1, 1)
+}
+
+priv fn Mesh.sphere(mut m: Mesh) {
+    let (columns, rows): (u32, u32) = (64, 32)
+    for r in 0..rows + 1 {
+        for c in 0..columns + 1 {
+            let (u, v) = (c.to_f32() / columns.to_f32(), r.to_f32() / rows.to_f32())
+            let (a, b) = (u * TAU, v * TAU * 0.5)
+            let n = math.Vec3.new(-a.sin() * b.sin(), b.cos(), -a.cos() * b.sin())
+            m.corner(n.scale(0.5), n, u, v)
+        }
+    }
+    m.grid(0, columns, rows)
+}
+
+priv fn Mesh.side(mut m: Mesh, bottom: f32, top: f32) {
+    let first = m.count()
+    let columns: u32 = 64
+    for r in 0..2u32 {
+        for c in 0..columns + 1 {
+            let u = c.to_f32() / columns.to_f32()
+            let a = u * TAU
+            let radius = if r == 0 { top } else { bottom }
+            let n = math.Vec3.new(-a.sin(), bottom - top, -a.cos()).normalize_or_zero()
+            m.corner(math.Vec3.new(-a.sin() * radius, 0.5 - r.to_f32(), -a.cos() * radius), n, u, r.to_f32())
+        }
+    }
+    m.grid(first, columns, 1)
+}
+
+priv fn Mesh.cap(mut m: Mesh, y: f32, facing: f32) {
+    let n = math.Vec3.new(0.0, facing, 0.0)
+    let middle = m.count()
+    let columns: u32 = 64
+    m.corner(math.Vec3.new(0.0, y, 0.0), n, 0.5, 0.5)
+    for c in 0..columns + 1 {
+        let a = c.to_f32() / columns.to_f32() * TAU
+        m.corner(math.Vec3.new(a.cos() * 0.5, y, a.sin() * 0.5), n, a.cos() * 0.5 + 0.5, a.sin() * 0.5 + 0.5)
+    }
+    // Seen from outside, corners run anticlockwise.
+    for c in 0..columns {
+        let (a, b) = if facing > 0.0 { (middle + 2 + c, middle + 1 + c) } else { (middle + 1 + c, middle + 2 + c) }
+        for i in [middle, a, b] { m.indices.push(i) }
+    }
+}
+
+priv fn Mesh.torus(mut m: Mesh) {
+    let (columns, rows): (u32, u32) = (64, 24)
+    let (big, small): (f32, f32) = (0.36, 0.14)
+    for r in 0..rows + 1 {
+        for c in 0..columns + 1 {
+            let (u, v) = (c.to_f32() / columns.to_f32(), r.to_f32() / rows.to_f32())
+            let (a, b) = (u * TAU, v * TAU)
+            let out = math.Vec3.new(-a.sin(), 0.0, -a.cos())
+            let n = out.scale(b.cos()).add(math.Vec3.new(0.0, -b.sin(), 0.0))
+            m.corner(out.scale(big).add(n.scale(small)), n, u, v)
+        }
+    }
+    m.grid(0, columns, rows)
+}

@@ -1,0 +1,23 @@
+Package {
+    name: "pocketlux"
+    version: "0.1.0"
+    entry: "pocketlux.main"
+    toolchain: "0.0.30"
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["plx_*"]
+        common: Link {
+            c_sources: ["native/gpu.c", "native/process.c"]
+            include_dirs: ["native", "vendor/include"]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra"]
+        }
+        linux: Link { libs: ["wgpu_native", "m"], lib_dirs: ["vendor/lib"] }
+        windows: Link {
+            libs: ["wgpu_native"]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

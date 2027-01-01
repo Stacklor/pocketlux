@@ -1,0 +1,181 @@
+/// Everything that runs on the graphics chip.
+namespace pocketlux.shaders
+
+pub const SOURCE: str = r#"
+struct Light { place: vec4f, color: vec4f }   // place.w: reach
+struct Globals {
+    view_proj: mat4x4f,
+    from_clip: mat4x4f,
+    sun_proj: mat4x4f,
+    eye: vec4f,          // w: exposure
+    sun: vec4f,          // direction to the sun, w: shadow texel in metres
+    sun_color: vec4f,    // w: fog per metre
+    sky_top: vec4f,      // w: number of lights
+    sky_horizon: vec4f,
+    sky_ground: vec4f,
+    lights: array<Light, 16>,
+}
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+
+const PI = 3.14159265;
+
+struct Vertex {
+    @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
+    @location(3) x: vec4f, @location(4) y: vec4f, @location(5) z: vec4f,   // rows of a 3x4 matrix
+    @location(6) color: vec4f, @location(7) surface: vec4f,               // metallic, roughness, emission, unused
+}
+struct Point {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
+    @location(3) @interpolate(flat) color: vec4f, @location(4) @interpolate(flat) surface: vec4f,
+}
+
+fn place(v: Vertex) -> vec3f {
+    let p = vec4f(v.position, 1.0);
+    return vec3f(dot(v.x, p), dot(v.y, p), dot(v.z, p));
+}
+
+@vertex fn shadow_vertex(v: Vertex) -> @builtin(position) vec4f { return g.sun_proj * vec4f(place(v), 1.0); }
+
+@vertex fn mesh_vertex(v: Vertex) -> Point {
+    var o: Point;
+    o.world = place(v);
+    o.clip = g.view_proj * vec4f(o.world, 1.0);
+    // The cofactor matrix keeps normals right under uneven scaling.
+    let a = v.x.xyz; let b = v.y.xyz; let c = v.z.xyz;
+    o.normal = vec3f(dot(cross(b, c), v.normal), dot(cross(c, a), v.normal), dot(cross(a, b), v.normal));
+    // Mirrored objects flip it.
+    if (dot(a, cross(b, c)) < 0.0) { o.normal = -o.normal; }
+    o.uv = v.uv; o.color = v.color; o.surface = v.surface;
+    return o;
+}
+
+fn sky(d: vec3f) -> vec3f {
+    let up = clamp(d.y, -1.0, 1.0);
+    if (up >= 0.0) { return mix(g.sky_horizon.rgb, g.sky_top.rgb, pow(up, 0.45)); }
+    return mix(g.sky_horizon.rgb, g.sky_ground.rgb, smoothstep(0.0, 0.4, -up));
+}
+// Sky light arriving over a wide cone, for matte surfaces and rough reflections.
+fn soft_sky(d: vec3f) -> vec3f {
+    let t = d.y * 0.5 + 0.5;
+    return mix(g.sky_ground.rgb, mix(g.sky_horizon.rgb, g.sky_top.rgb, 0.4 * t * t), smoothstep(0.0, 0.75, t));
+}
+
+fn sunlight(world: vec3f, n: vec3f) -> f32 {
+    let clip = g.sun_proj * vec4f(world + n * g.sun.w * 1.5, 1.0);
+    let uv = clip.xy * vec2f(0.5, -0.5) + 0.5;
+    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || clip.z > 1.0) { return 1.0; }
+    let texel = 1.0 / 2048.0;
+    var lit = 0.0;
+    for (var y = -1.5; y < 2.0; y += 1.0) {
+        for (var x = -1.5; x < 2.0; x += 1.0) {
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(x, y) * texel * 1.3, clip.z);
+        }
+    }
+    return lit / 16.0;
+}
+
+fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f, base: vec3f, metal: f32) -> vec3f {
+    let nl = dot(n, l);
+    if (nl <= 0.0) { return vec3f(0.0); }
+    let h = normalize(v + l);
+    let nv = max(dot(n, v), 1e-3); let nh = max(dot(n, h), 0.0); let vh = max(dot(v, h), 0.0);
+    let a = rough * rough; let a2 = a * a;
+    let q = nh * nh * (a2 - 1.0) + 1.0;
+    let spread = a2 / (PI * q * q);
+    let mask = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
+    let f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    return ((1.0 - f) * (1.0 - metal) * base / PI + f * spread * mask) * nl;
+}
+
+@group(1) @binding(0) var image: texture_2d<f32>;
+@group(1) @binding(1) var image_sampler: sampler;
+
+@fragment fn mesh_fragment(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let texel = textureSample(image, image_sampler, p.uv);
+    let base = p.color.rgb * texel.rgb;
+    let alpha = p.color.a * texel.a;
+    let v = normalize(g.eye.xyz - p.world);
+    var n = normalize(p.normal);
+    if (dot(n, v) < 0.0 && !front) { n = -n; }
+    let metal = p.surface.x;
+    // Widen highlights where the normal changes quickly, or they flicker in motion.
+    let bend = dot(dpdx(n), dpdx(n)) + dot(dpdy(n), dpdy(n));
+    let rough = clamp(sqrt(p.surface.y * p.surface.y + min(bend, 0.18)), 0.05, 1.0);
+    let f0 = mix(vec3f(0.04), base, metal);
+
+    var light = shine(n, v, g.sun.xyz, rough, f0, base, metal) * g.sun_color.rgb;
+    if (dot(n, g.sun.xyz) > 0.0) { light *= sunlight(p.world, n); }
+    for (var i = 0; i < i32(g.sky_top.w); i++) {
+        let to = g.lights[i].place.xyz - p.world;
+        let d2 = max(dot(to, to), 1e-4);
+        let reach = g.lights[i].place.w;
+        let fade = clamp(1.0 - pow(d2 / (reach * reach), 2.0), 0.0, 1.0);
+        light += shine(n, v, to / sqrt(d2), rough, f0, base, metal) * g.lights[i].color.rgb * fade * fade / d2;
+    }
+    let nv = max(dot(n, v), 0.0);
+    let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    let r = reflect(-v, n);
+    light += (1.0 - fr) * (1.0 - metal) * base * soft_sky(n);
+    light += fr * mix(sky(r), soft_sky(r), sqrt(rough));
+    light += base * p.surface.z;
+
+    let haze = 1.0 - exp(-length(g.eye.xyz - p.world) * g.sun_color.w);
+    return vec4f(mix(light, sky(-v * vec3f(1.0, 0.0, 1.0)), haze) * g.eye.w, alpha);
+}
+
+struct Full { @builtin(position) clip: vec4f, @location(0) uv: vec2f }
+fn corner(i: u32) -> Full {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return Full(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);
+}
+@vertex fn full_vertex(@builtin(vertex_index) i: u32) -> Full { return corner(i); }
+@vertex fn sky_vertex(@builtin(vertex_index) i: u32) -> Full {
+    var o = corner(i);
+    o.clip.z = 1.0;
+    return o;
+}
+@fragment fn sky_fragment(p: Full) -> @location(0) vec4f {
+    let far = g.from_clip * vec4f(p.uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 1.0, 1.0);
+    let d = normalize(far.xyz / far.w - g.eye.xyz);
+    let near = max(dot(d, g.sun.xyz), 0.0);
+    let glow = g.sun_color.rgb * (smoothstep(0.99985, 0.99995, near) * 12.0 + pow(near, 350.0) * 0.25 + pow(near, 12.0) * 0.02);
+    return vec4f((sky(d) + select(vec3f(0.0), glow, d.y > -0.02)) * g.eye.w, 1.0);
+}
+
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var picture_sampler: sampler;
+
+// Khronos PBR Neutral: keeps the colours you picked, and rolls off only the brightest light.
+fn neutral(c0: vec3f) -> vec3f {
+    let start = 0.8 - 0.04; let desaturation = 0.15;
+    let x = min(c0.r, min(c0.g, c0.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    let c = c0 - offset;
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start) { return c; }
+    let d = 1.0 - start;
+    let new_peak = 1.0 - d * d / (peak + d - start);
+    let k = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(c * new_peak / peak, vec3f(new_peak), k);
+}
+@fragment fn tone_fragment(p: Full) -> @location(0) vec4f {
+    let c = clamp(neutral(textureLoad(picture, vec2i(p.clip.xy), 0).rgb), vec3f(0.0), vec3f(1.0));
+    let s = select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+    // Half a step of noise hides banding in skies.
+    let noise = fract(52.9829189 * fract(dot(floor(p.clip.xy), vec2f(0.06711056, 0.00583715)))) - 0.5;
+    return vec4f(s + noise / 255.0, 1.0);
+}
+// BT.709 video range, the colours every player expects for HD video.
+@fragment fn luma_fragment(p: Full) -> @location(0) vec4f {
+    let c = textureLoad(picture, vec2i(p.clip.xy), 0).rgb;
+    return vec4f((16.0 + 219.0 * dot(c, vec3f(0.2126, 0.7152, 0.0722))) / 255.0);
+}
+@fragment fn chroma_fragment(p: Full) -> @location(0) vec4f {
+    let c = textureSampleLevel(picture, picture_sampler, p.uv, 0.0).rgb;
+    let y = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+    return vec4f((128.0 + 224.0 * (c.b - y) / 1.8556) / 255.0, (128.0 + 224.0 * (c.r - y) / 1.5748) / 255.0, 0.0, 0.0);
+}
+"#

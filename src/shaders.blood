@@ -129,7 +129,9 @@ fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f, base: vec3f, metal
 fn bumped(n: vec3f, world: vec3f, uv: vec2f) -> vec3f {
     let b = textureSample(bumps, image_sampler, uv).xyz * 2.0 - 1.0;
     let px = dpdx(world); let py = dpdy(world); let ux = dpdx(uv); let uy = dpdy(uv);
-    let a = cross(py, n); let c = cross(n, px);
+    // Screen y runs downwards, so without this the bumps would be lit from the wrong side.
+    let way = sign(dot(cross(px, py), n));
+    let a = cross(py, n) * way; let c = cross(n, px) * way;
     let t = a * ux.x + c * uy.x;
     let s = a * ux.y + c * uy.y;
     let size = max(dot(t, t), dot(s, s));

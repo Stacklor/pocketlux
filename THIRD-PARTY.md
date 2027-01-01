@@ -5,6 +5,6 @@
 - [Blood](https://github.com/anomalyco/blood) standard library and its `math` and `image` packages, MIT.
 - The tone curve is [Khronos PBR Neutral](https://github.com/KhronosGroup/ToneMapping).
 
-- The forest picture in the README uses models and a sky from [Poly Haven](https://polyhaven.com), CC0.
+- The forest pictures in the README use models and a sky from [Poly Haven](https://polyhaven.com), CC0.
 
 FFmpeg is not included. Pocketlux runs the copy installed on your PC.
